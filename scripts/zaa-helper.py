@@ -268,10 +268,14 @@ def match_quote(args):
             words = [w for w in words if w["page"] == args.page_hint]
 
         result = find_quote_in_words(words, args.quote, args.page_hint)
-        # Require a solid exact match (>= 3 words); anything less is likely a
-        # garbled live transcription. Fall back to a sentence-level fuzzy match
-        # so a mostly-correct quote still highlights the right sentence.
-        if result and result.get("matched_words", 0) >= 3:
+        spoken_len = len([w for w in args.quote.split() if normalize_word(w)])
+        matched = result.get("matched_words", 0) if result else 0
+
+        # A strong exact match: at least 3 words AND it covers most of the
+        # spoken phrase. If only a small fragment matches exactly (e.g.
+        # "means that we" out of an 11-word phrase), prefer a full-sentence
+        # fuzzy match so the whole sentence gets highlighted.
+        if result and matched >= 3 and matched >= 0.6 * spoken_len:
             write_output(args.output, {**result, "found": True})
             return
 
@@ -311,14 +315,27 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
         sentence_words = words[start:end]
         if not sentence_words:
             continue
-        norm_set = set(sw["normalized"] for sw in sentence_words if sw["normalized"])
+        norm_list = [sw["normalized"] for sw in sentence_words if sw["normalized"]]
+        if not norm_list:
+            continue
+        norm_set = set(norm_list)
         # Count distinct spoken words present in this sentence
         present = sum(1 for wn in spoken if wn in norm_set)
-        # Prefer sentences that contain the early spoken words (the quote's
-        # beginning) and score higher overall
-        early = sum(1 for wn in spoken[:3] if wn in norm_set)
-        score = present + early
-        if score > best_score and present >= min_overlap:
+        if present < min_overlap:
+            continue
+        # Strongly prefer sentences whose beginning matches the beginning of
+        # the spoken phrase (the user reads from the sentence start). This
+        # disambiguates sentences that merely share a few common words.
+        start_bonus = 0
+        for k in range(min(4, len(spoken), len(norm_list))):
+            if norm_list[k] == spoken[k]:
+                start_bonus += 3
+            else:
+                break
+        if spoken and spoken[0] in norm_list[:4]:
+            start_bonus += 1
+        score = present * 2 + start_bonus
+        if score > best_score:
             best_score = score
             best = (start, end, present)
 

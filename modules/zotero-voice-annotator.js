@@ -27,6 +27,7 @@ const VoiceAnnotator = {
     partialLine: "",
     lastRead: 0,
     streamDone: false,
+    polling: false,          // guards against overlapping poll invocations
     toolbarButtons: [],      // [{ reader, button }]
     overlayDocs: []          // iframe documents that received an overlay
   },
@@ -1111,6 +1112,9 @@ const VoiceAnnotator = {
     }
 
     // Pick up any remaining output and force-resolve pending triggers
+    for (let i = 0; i < 30 && this.live.polling; i++) {
+      await Zotero.Promise.delay(100);
+    }
     try { await this.pollStreamOutput(); } catch (e) {}
     try { await this.processStreamWords(true); } catch (e) {}
 
@@ -1133,6 +1137,7 @@ const VoiceAnnotator = {
       if (idx !== -1) this.live.overlayDocs.splice(idx, 1);
     }
     this.live.active = false;
+    this.live.polling = false;
     this.live.capturing = false;
     this.live.reader = null;
     this.live.pdfItem = null;
@@ -1158,54 +1163,66 @@ const VoiceAnnotator = {
   },
 
   async pollStreamOutput() {
-    if (!this.live.active && !this.live.capturing) return;
-
-    // Stop if the reader/document that owns this session is gone
-    if (this.live.capturing && this.live.reader) {
-      let alive = false;
-      try {
-        const doc = this.getReaderDoc(this.live.reader);
-        alive = !!(doc && doc.body && doc.defaultView);
-      } catch (e) {
-        alive = false;
-      }
-      if (!alive) {
-        this.log("warn", "Reader no longer available; stopping live annotation");
-        await this.exitLive();
-        return;
-      }
-    }
-
-    if (!this.live.streamOutPath) return;
-    let text;
+    // Guard: setInterval can fire while a previous poll is still running
+    // (e.g. during a slow match). Only one poll may read/advance the stream
+    // file at a time.
+    if (this.live.polling) return;
+    this.live.polling = true;
     try {
-      text = await Zotero.File.getContentsAsync(this.live.streamOutPath);
-    } catch (e) {
-      return; // output file not created yet
-    }
+      if (!this.live.active && !this.live.capturing) return;
 
-    if (text.length > this.live.lastRead) {
-      this.live.partialLine += text.slice(this.live.lastRead);
-      this.live.lastRead = text.length;
-      const lines = this.live.partialLine.split("\n");
-      this.live.partialLine = lines.pop(); // may be an incomplete line
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed) this.handleStreamLine(trimmed);
+      // Stop if the reader/document that owns this session is gone
+      if (this.live.capturing && this.live.reader) {
+        let alive = false;
+        try {
+          const doc = this.getReaderDoc(this.live.reader);
+          alive = !!(doc && doc.body && doc.defaultView);
+        } catch (e) {
+          alive = false;
+        }
+        if (!alive) {
+          this.log("warn", "Reader no longer available; stopping live annotation");
+          await this.exitLive();
+          return;
+        }
       }
-    }
 
-    // If the user has finished speaking but a trigger is still pending with
-    // actual content, resolve it now. The stall threshold must exceed the
-    // stream's flush interval (words arrive in bursts every ~2s), otherwise
-    // normal chunked speech would be mistaken for silence and the trigger
-    // would be consumed before its quote words arrive.
-    const flushInterval = Number(Zotero.Prefs.get("extensions.zotero-voice-annotator.liveFlushInterval", true)) || 2;
-    const stallThresholdMs = Math.max(this.getLiveSilenceTimeout() * 1000, flushInterval * 1000 + 500);
-    const stalled = this.live.capturing
-      && this.live.pendingTriggers.some(t => !t.resolved && (this.live.words.length - t.endWordIndex) > 0)
-      && (Date.now() - this.live.lastWordTime) > stallThresholdMs;
-    await this.processStreamWords(stalled);
+      if (!this.live.streamOutPath) return;
+      let text;
+      try {
+        text = await Zotero.File.getContentsAsync(this.live.streamOutPath);
+      } catch (e) {
+        return; // output file not created yet
+      }
+
+      if (text.length > this.live.lastRead) {
+        this.live.partialLine += text.slice(this.live.lastRead);
+        this.live.lastRead = text.length;
+        const lines = this.live.partialLine.split("\n");
+        this.live.partialLine = lines.pop(); // may be an incomplete line
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed) this.handleStreamLine(trimmed);
+        }
+      }
+
+      // If the user has finished speaking but a trigger is still pending with
+      // actual content, resolve it now. The stall threshold must exceed the
+      // stream's flush interval (words arrive in bursts every ~2s), otherwise
+      // normal chunked speech would be mistaken for silence and the trigger
+      // would be consumed before its quote words arrive.
+      const flushInterval = Number(Zotero.Prefs.get("extensions.zotero-voice-annotator.liveFlushInterval", true)) || 2;
+      const stallThresholdMs = Math.max(this.getLiveSilenceTimeout() * 1000, flushInterval * 1000 + 500);
+      const stalled = this.live.capturing
+        && this.live.pendingTriggers.some(t => !t.resolved && (this.live.words.length - t.endWordIndex) > 0)
+        && (Date.now() - this.live.lastWordTime) > stallThresholdMs;
+
+      // Don't await the annotation work here (it can take seconds spawning
+      // Python); the queue serializes it and the poll must stay responsive.
+      this.processStreamWords(stalled);
+    } finally {
+      this.live.polling = false;
+    }
   },
 
   handleStreamLine(line) {
