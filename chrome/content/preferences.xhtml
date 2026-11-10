@@ -6,36 +6,34 @@
 <vbox xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
       xmlns:html="http://www.w3.org/1999/xhtml"
       id="zva-preferences"
-      style="padding: 16px; min-width: 500px;">
+      style="padding: 16px; min-width: 520px;">
 
   <html:style>
-    #zva-preferences .mv-row {
-      margin: 8px 0;
-      align-items: center;
-    }
-    #zva-preferences html|label {
-      display: inline-block;
-      width: 220px;
-      font-weight: 600;
+    #zva-preferences .mv-row { margin: 8px 0; align-items: center; }
+    #zva-preferences html|label.mv-label {
+      display: inline-block; width: 220px; font-weight: 600;
     }
     #zva-preferences html|input[type="text"],
     #zva-preferences html|input[type="number"] {
-      padding: 4px 6px;
-      border: 1px solid #999;
-      border-radius: 3px;
-      font-size: 0.95em;
+      padding: 4px 6px; border: 1px solid #999; border-radius: 3px; font-size: 0.95em;
     }
-    #zva-preferences .mv-trigger-row {
-      margin: 4px 0;
-      align-items: center;
-    }
+    #zva-preferences .mv-trigger-row { margin: 4px 0; align-items: center; }
+    #zva-preferences .mv-hint { margin-top: 4px; font-size: 0.88em; color: gray; }
+    #zva-preferences #zva-status { margin: 6px 0; padding: 6px 8px; border-radius: 4px; font-size: 0.9em; display: none; }
+    #zva-preferences #zva-status.warn { display: block; background: #fff4e5; border: 1px solid #f0b46b; color: #8a5a00; }
+    #zva-preferences #zva-status.ok { display: block; background: #eaf7ee; border: 1px solid #93d3a5; color: #23663a; }
+    #zva-preferences .mv-swatch { width: 16px; height: 16px; border-radius: 3px; margin-left: 8px; border: 1px solid #888; display: inline-block; }
   </html:style>
+
+  <hbox class="mv-row" align="center">
+    <checkbox id="zva-enabled" label="Enable Zotero Voice Annotator" oncommand="ZVAPrefs.saveAllPrefs()" />
+  </hbox>
 
   <groupbox>
     <label value="Transcription" style="font-weight: bold;" />
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-transcriptionMode">Mode:</html:label>
+      <html:label for="zva-transcriptionMode" class="mv-label">Mode:</html:label>
       <menulist id="zva-transcriptionMode" oncommand="ZVAPrefs.saveAllPrefs()">
         <menupopup>
           <menuitem value="python" label="Python Script (faster-whisper)" />
@@ -45,44 +43,74 @@
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-pythonPath">Python Path (optional):</html:label>
+      <html:label for="zva-whisperModel" class="mv-label">Whisper Model:</html:label>
+      <menulist id="zva-whisperModel" editable="true" oncommand="ZVAPrefs.saveAllPrefs()">
+        <menupopup>
+          <menuitem value="tiny" label="tiny (fastest, least accurate)" />
+          <menuitem value="base" label="base (fast)" />
+          <menuitem value="small" label="small (balanced)" />
+          <menuitem value="medium" label="medium (accurate, slow)" />
+          <menuitem value="large" label="large (most accurate, slowest)" />
+          <menuitem value="tiny.en" label="tiny.en (English only)" />
+          <menuitem value="base.en" label="base.en (English only)" />
+          <menuitem value="small.en" label="small.en (English, best trade)" />
+          <menuitem value="medium.en" label="medium.en (English only)" />
+        </menupopup>
+      </menulist>
+    </hbox>
+    <description class="mv-hint">Used for batch and as the accurate live model. Larger = more accurate but slower.</description>
+
+    <hbox class="mv-row" align="center">
+      <html:label for="zva-language" class="mv-label">Language:</html:label>
+      <menulist id="zva-language" oncommand="ZVAPrefs.saveAllPrefs()">
+        <menupopup>
+          <menuitem value="auto" label="Auto-detect" />
+          <menuitem value="en" label="English" />
+          <menuitem value="es" label="Spanish" />
+          <menuitem value="fr" label="French" />
+          <menuitem value="de" label="German" />
+          <menuitem value="pt" label="Portuguese" />
+          <menuitem value="it" label="Italian" />
+          <menuitem value="nl" label="Dutch" />
+          <menuitem value="ja" label="Japanese" />
+          <menuitem value="zh" label="Chinese" />
+          <menuitem value="ru" label="Russian" />
+        </menupopup>
+      </menulist>
+    </hbox>
+
+    <hbox class="mv-row" align="center">
+      <html:label for="zva-pythonPath" class="mv-label">Python Path (optional):</html:label>
       <html:input type="text" id="zva-pythonPath" style="width: 300px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-helperScriptPath">Helper Script Path (optional):</html:label>
+      <html:label for="zva-helperScriptPath" class="mv-label">Helper Script Path (optional):</html:label>
       <html:input type="text" id="zva-helperScriptPath" style="width: 300px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-customCommandPath">Custom Command Path:</html:label>
+      <html:label for="zva-customCommandPath" class="mv-label">Custom Command Path:</html:label>
       <html:input type="text" id="zva-customCommandPath" style="width: 300px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-customCommandArgs">Custom Command Args (use {audio}):</html:label>
+      <html:label for="zva-customCommandArgs" class="mv-label">Custom Command Args ({audio}):</html:label>
       <html:input type="text" id="zva-customCommandArgs" style="width: 300px;" onchange="ZVAPrefs.saveAllPrefs()" />
-    </hbox>
-
-    <hbox class="mv-row" align="center">
-      <html:label for="zva-whisperModel">Whisper Model:</html:label>
-      <html:input type="text" id="zva-whisperModel" style="width: 120px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
   </groupbox>
 
   <groupbox style="margin-top: 12px;">
     <label value="Trigger Words &amp; Colors" style="font-weight: bold;" />
+    <description class="mv-hint">Say a trigger phrase followed by the text you want highlighted.</description>
 
-    <description style="margin-top: 5px; font-size: 0.9em; color: gray;">
-      Say a trigger phrase followed by the text you want highlighted.
-    </description>
-
-    <vbox id="zva-triggers-list" style="margin: 8px 0;">
-    </vbox>
+    <vbox id="zva-triggers-list" style="margin: 8px 0;"></vbox>
 
     <hbox style="margin-top: 8px;">
       <button label="+ Add Trigger" oncommand="ZVAPrefs.addTriggerRow()" />
       <button label="Reset Defaults" oncommand="ZVAPrefs.resetDefaults()" style="margin-left: 8px;" />
+      <button label="Import…" oncommand="ZVAPrefs.importTriggers()" style="margin-left: 8px;" />
+      <button label="Export…" oncommand="ZVAPrefs.exportTriggers()" style="margin-left: 8px;" />
     </hbox>
   </groupbox>
 
@@ -90,12 +118,17 @@
     <label value="Annotation Behavior" style="font-weight: bold;" />
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-silenceTimeout">Silence Timeout (seconds):</html:label>
+      <html:label for="zva-silenceTimeout" class="mv-label">Silence Timeout (seconds):</html:label>
       <html:input type="number" id="zva-silenceTimeout" min="1" max="60" style="width: 80px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-logLevel">Log Level:</html:label>
+      <html:label for="zva-annotationTag" class="mv-label">Annotation Tag (optional):</html:label>
+      <html:input type="text" id="zva-annotationTag" style="width: 180px;" onchange="ZVAPrefs.saveAllPrefs()" placeholder="voice-annotator" />
+    </hbox>
+
+    <hbox class="mv-row" align="center">
+      <html:label for="zva-logLevel" class="mv-label">Log Level:</html:label>
       <menulist id="zva-logLevel" oncommand="ZVAPrefs.saveAllPrefs()">
         <menupopup>
           <menuitem value="debug" label="Debug" />
@@ -113,14 +146,10 @@
 
   <groupbox style="margin-top: 12px;">
     <label value="Live Voice Annotation" style="font-weight: bold;" />
-
-    <description style="margin-top: 5px; font-size: 0.9em; color: gray;">
-      In the PDF reader, press the shortcut or the mic button to annotate live.
-      Requires: pip install faster-whisper pymupdf sounddevice
-    </description>
+    <description class="mv-hint">In the PDF reader, press the shortcut or the mic button to annotate live.</description>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-liveMode">Recording Mode:</html:label>
+      <html:label for="zva-liveMode" class="mv-label">Recording Mode:</html:label>
       <menulist id="zva-liveMode" oncommand="ZVAPrefs.saveAllPrefs()">
         <menupopup>
           <menuitem value="toggle" label="Toggle (press to start/stop)" />
@@ -131,7 +160,19 @@
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-liveMicBackend">Microphone Backend:</html:label>
+      <html:label for="zva-livePartialModel" class="mv-label">Live Partial Model:</html:label>
+      <menulist id="zva-livePartialModel" oncommand="ZVAPrefs.saveAllPrefs()">
+        <menupopup>
+          <menuitem value="tiny" label="tiny (fastest partials)" />
+          <menuitem value="base" label="base (recommended)" />
+          <menuitem value="small" label="small (accurate partials)" />
+        </menupopup>
+      </menulist>
+    </hbox>
+    <description class="mv-hint">Fast model for interim words; the Whisper Model above finalizes each utterance.</description>
+
+    <hbox class="mv-row" align="center">
+      <html:label for="zva-liveMicBackend" class="mv-label">Microphone Backend:</html:label>
       <menulist id="zva-liveMicBackend" oncommand="ZVAPrefs.saveAllPrefs()">
         <menupopup>
           <menuitem value="helper" label="Helper app (macOS, recommended)" />
@@ -142,36 +183,55 @@
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-liveShortcut">Keyboard Shortcut:</html:label>
+      <html:label for="zva-liveShortcut" class="mv-label">Keyboard Shortcut:</html:label>
       <html:input type="text" id="zva-liveShortcut" readonly="readonly"
                   style="width: 180px; background: #f4f4f4;"
                   placeholder="Click, then press keys" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-liveFlushInterval">Live Transcription Interval (sec):</html:label>
+      <html:label for="zva-liveFlushInterval" class="mv-label">Live Transcription Interval (sec):</html:label>
       <html:input type="number" id="zva-liveFlushInterval" min="1" max="10" style="width: 80px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
-      <html:label for="zva-liveSilenceTimeout">Live Utterance Pause (sec):</html:label>
+      <html:label for="zva-liveSilenceTimeout" class="mv-label">Live Utterance Pause (sec):</html:label>
       <html:input type="number" id="zva-liveSilenceTimeout" min="0.5" max="10" step="0.1" style="width: 80px;" onchange="ZVAPrefs.saveAllPrefs()" />
     </hbox>
 
     <hbox class="mv-row" align="center">
       <checkbox id="zva-liveShowOverlay" label="Show trigger word overlay in PDF reader" oncommand="ZVAPrefs.saveAllPrefs()" />
     </hbox>
+
+    <hbox class="mv-row" align="center">
+      <checkbox id="zva-liveShowTranscript" label="Show recognized transcript in the overlay" oncommand="ZVAPrefs.saveAllPrefs()" />
+    </hbox>
+
+    <hbox class="mv-row" align="center">
+      <html:label for="zva-liveOverlayCorner" class="mv-label">Overlay corner:</html:label>
+      <menulist id="zva-liveOverlayCorner" oncommand="ZVAPrefs.saveAllPrefs()">
+        <menupopup>
+          <menuitem value="top-right" label="Top right" />
+          <menuitem value="top-left" label="Top left" />
+          <menuitem value="bottom-right" label="Bottom right" />
+          <menuitem value="bottom-left" label="Bottom left" />
+        </menupopup>
+      </menulist>
+      <button label="Reset Position" oncommand="ZVAPrefs.resetOverlayPosition()" style="margin-left: 8px;" />
+    </hbox>
   </groupbox>
 
   <groupbox style="margin-top: 12px;">
-    <label value="Dependencies" style="font-weight: bold;" />
-    <description style="margin-top: 5px; font-size: 0.9em; color: gray;">
-      For Python mode, install: pip install faster-whisper pymupdf sounddevice
-    </description>
+    <label value="Setup &amp; Diagnostics" style="font-weight: bold;" />
+    <description class="mv-hint" id="zva-deps-info">For Python mode: pip install faster-whisper pymupdf sounddevice</description>
     <hbox class="mv-row" align="center" style="margin-top: 6px;">
       <button label="Check Setup" oncommand="ZVAPrefs.checkSetup()" />
-      <description style="margin-left: 8px; font-size: 0.9em; color: gray;">Verify Python packages and the microphone.</description>
+      <button label="Test Transcription (3s)" oncommand="ZVAPrefs.testTranscription()" style="margin-left: 8px;" />
+      <button label="Copy Diagnostics" oncommand="ZVAPrefs.copyDiagnostics()" style="margin-left: 8px;" />
+      <button label="Clear Downloaded Models" oncommand="ZVAPrefs.clearModels()" style="margin-left: 8px;" />
     </hbox>
   </groupbox>
+
+  <description id="zva-status"></description>
 
 </vbox>

@@ -9,7 +9,8 @@
   const P  = (k, fallback) => {
     try {
       if (typeof Zotero !== "undefined" && Zotero.Prefs && Zotero.Prefs.get) {
-        return Zotero.Prefs.get(PREF + k, true);
+        const v = Zotero.Prefs.get(PREF + k, true);
+        return v === undefined ? fallback : v;
       }
     } catch (e) {
       dump("[ZoteroVoiceAnnotatorPrefs] get failed: " + e + "\n");
@@ -51,6 +52,8 @@
     { phrase: "Definition", color: "#5fb236" }
   ];
 
+  const MODELS = ["tiny", "base", "small", "medium", "large", "tiny.en", "base.en", "small.en", "medium.en"];
+
   function getTriggers() {
     try {
       const raw = P("triggers", "");
@@ -68,7 +71,27 @@
     SP("triggers", JSON.stringify(triggers));
   }
 
-  function createColorMenulist(selectedValue) {
+  // XUL menulists silently blank if the value isn't one of the items; add it.
+  function ensureMenulistValue(menulist, value, label) {
+    if (!menulist || value === undefined || value === null || value === "") return;
+    const popup = menulist.querySelector("menupopup");
+    let found = false;
+    if (popup) {
+      for (const item of popup.children) {
+        if (item.getAttribute("value") === String(value)) { found = true; break; }
+      }
+      if (!found) {
+        const XUL = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
+        const item = document.createElementNS(XUL, "menuitem");
+        item.setAttribute("value", String(value));
+        item.setAttribute("label", label || String(value));
+        popup.appendChild(item);
+      }
+    }
+    menulist.value = String(value);
+  }
+
+  function createColorMenulist(selectedValue, swatch) {
     const XUL = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
     const menulist = document.createElementNS(XUL, "menulist");
     const popup = document.createElementNS(XUL, "menupopup");
@@ -80,7 +103,11 @@
     }
     menulist.appendChild(popup);
     menulist.setAttribute("value", selectedValue || COLORS[0].value);
-    menulist.addEventListener("command", saveAllPrefs);
+    if (swatch) swatch.style.background = selectedValue || COLORS[0].value;
+    menulist.addEventListener("command", () => {
+      if (swatch) swatch.style.background = menulist.value;
+      saveAllPrefs();
+    });
     return menulist;
   }
 
@@ -101,14 +128,18 @@
     input.setAttribute("style", "width: 180px;");
     row.appendChild(input);
 
-    const colorList = createColorMenulist(trigger.color);
+    const swatch = document.createElementNS(HTML, "span");
+    swatch.setAttribute("class", "mv-swatch");
+    row.appendChild(swatch);
+
+    const colorList = createColorMenulist(trigger.color, swatch);
     colorList.setAttribute("style", "width: 120px; margin-left: 8px;");
     row.appendChild(colorList);
 
     const removeBtn = document.createElementNS(XUL, "button");
     removeBtn.setAttribute("label", "−");
     removeBtn.setAttribute("style", "margin-left: 8px; min-width: 28px;");
-    removeBtn.addEventListener("command", function() {
+    removeBtn.addEventListener("command", function () {
       if (row.parentNode) row.parentNode.removeChild(row);
       saveAllPrefs();
     });
@@ -120,14 +151,8 @@
   function renderTriggers() {
     const container = document.getElementById("zva-triggers-list");
     if (!container) return;
-    while (container.firstChild) {
-      container.removeChild(container.firstChild);
-    }
-    const triggers = getTriggers();
-    mvLog("renderTriggers: " + triggers.length + " triggers");
-    for (const t of triggers) {
-      container.appendChild(createTriggerRow(t));
-    }
+    while (container.firstChild) container.removeChild(container.firstChild);
+    for (const t of getTriggers()) container.appendChild(createTriggerRow(t));
   }
 
   function collectTriggers() {
@@ -137,9 +162,7 @@
       const input = row.querySelector("input");
       const colorList = row.querySelector("menulist");
       const phrase = (input ? input.value : "").trim();
-      if (phrase) {
-        triggers.push({ phrase, color: colorList ? colorList.value : COLORS[0].value });
-      }
+      if (phrase) triggers.push({ phrase, color: colorList ? colorList.value : COLORS[0].value });
     }
     return triggers;
   }
@@ -153,11 +176,40 @@
     if (input) input.focus();
   }
 
+  // Reset triggers + core numeric defaults (section-level reset).
   function resetDefaults() {
-    const timeoutInput = document.getElementById("zva-silenceTimeout");
-    if (timeoutInput) timeoutInput.value = 5;
+    const t = document.getElementById("zva-silenceTimeout");
+    if (t) t.value = 5;
+    const u = document.getElementById("zva-liveFlushInterval");
+    if (u) u.value = 2;
+    const p = document.getElementById("zva-liveSilenceTimeout");
+    if (p) p.value = 3;
     saveTriggers(DEFAULT_TRIGGERS.map(t => ({ ...t })));
     renderTriggers();
+    saveAllPrefs();
+  }
+
+  // Reset EVERYTHING to defaults.
+  function resetAll() {
+    const win = Zotero.getMainWindows ? Zotero.getMainWindows()[0] : null;
+    const ok = !win || win.confirm("Reset ALL Zotero Voice Annotator settings to defaults?");
+    if (!ok) return;
+    try {
+      const defaults = {
+        enabled: true, transcriptionMode: "python", pythonPath: "", helperScriptPath: "",
+        customCommandPath: "", customCommandArgs: "", whisperModel: "base", language: "auto",
+        annotationTag: "voice-annotator", silenceTimeout: 5, skipDuplicates: true, logLevel: "info",
+        liveMode: "toggle", livePartialModel: "base", liveMicBackend: "helper",
+        liveShortcut: "CmdOrCtrl+Shift+V", liveFlushInterval: 2, liveSilenceTimeout: 3,
+        liveShowOverlay: true, liveShowTranscript: true, liveOverlayCorner: "top-right"
+      };
+      for (const [k, v] of Object.entries(defaults)) SP(k, v);
+      SP("liveOverlayPos", "");
+      saveTriggers(DEFAULT_TRIGGERS.map(t => ({ ...t })));
+      init();
+    } catch (e) {
+      mvLog("resetAll error: " + e);
+    }
   }
 
   function captureShortcut(input) {
@@ -165,7 +217,6 @@
     input.addEventListener("keydown", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      // Ignore bare modifier presses
       if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
       const mods = [];
       if (e.metaKey || e.ctrlKey) mods.push("CmdOrCtrl");
@@ -177,30 +228,59 @@
       SP("liveShortcut", combo);
       saveAllPrefs();
     });
-    input.addEventListener("click", () => {
-      input.select();
-    });
+    input.addEventListener("click", () => input.select());
+  }
+
+  function setStatus(msg, kind) {
+    const el = document.getElementById("zva-status");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.className = kind || "";
+  }
+
+  function validate() {
+    const issues = [];
+    const triggers = collectTriggers();
+    if (triggers.length === 0) issues.push("no trigger phrases");
+    const seen = new Set();
+    for (const t of triggers) {
+      const k = t.phrase.toLowerCase();
+      if (seen.has(k)) issues.push(`duplicate trigger "${t.phrase}"`);
+      seen.add(k);
+    }
+    const model = document.getElementById("zva-whisperModel")?.value || "";
+    if (!MODELS.includes(model) && !model) issues.push("no Whisper model set");
+    if (issues.length) setStatus("⚠ " + issues.join("; "), "warn");
+    else setStatus("Settings look valid.", "ok");
   }
 
   function saveAllPrefs() {
     mvLog("saveAllPrefs called");
     try {
-      SP("transcriptionMode", document.getElementById("zva-transcriptionMode").value);
-      SP("pythonPath", document.getElementById("zva-pythonPath").value);
-      SP("helperScriptPath", document.getElementById("zva-helperScriptPath").value);
-      SP("customCommandPath", document.getElementById("zva-customCommandPath").value);
-      SP("customCommandArgs", document.getElementById("zva-customCommandArgs").value);
-      SP("whisperModel", document.getElementById("zva-whisperModel").value);
-      SP("silenceTimeout", parseInt(document.getElementById("zva-silenceTimeout").value, 10) || 5);
-      SP("skipDuplicates", document.getElementById("zva-skipDuplicates").checked);
-      SP("logLevel", document.getElementById("zva-logLevel").value);
-      SP("liveMode", document.getElementById("zva-liveMode").value);
-      SP("liveMicBackend", document.getElementById("zva-liveMicBackend").value);
-      SP("liveShortcut", document.getElementById("zva-liveShortcut").value);
-      SP("liveFlushInterval", parseInt(document.getElementById("zva-liveFlushInterval").value, 10) || 2);
-      SP("liveSilenceTimeout", parseFloat(document.getElementById("zva-liveSilenceTimeout").value) || 3);
-      SP("liveShowOverlay", document.getElementById("zva-liveShowOverlay").checked);
+      const g = (id) => document.getElementById(id);
+      SP("enabled", g("zva-enabled").checked);
+      SP("transcriptionMode", g("zva-transcriptionMode").value);
+      SP("whisperModel", g("zva-whisperModel").value.trim());
+      SP("language", g("zva-language").value);
+      SP("pythonPath", g("zva-pythonPath").value);
+      SP("helperScriptPath", g("zva-helperScriptPath").value);
+      SP("customCommandPath", g("zva-customCommandPath").value);
+      SP("customCommandArgs", g("zva-customCommandArgs").value);
+      SP("silenceTimeout", parseInt(g("zva-silenceTimeout").value, 10) || 5);
+      SP("annotationTag", g("zva-annotationTag").value.trim());
+      SP("skipDuplicates", g("zva-skipDuplicates").checked);
+      SP("logLevel", g("zva-logLevel").value);
+      SP("liveMode", g("zva-liveMode").value);
+      SP("livePartialModel", g("zva-livePartialModel").value);
+      SP("liveMicBackend", g("zva-liveMicBackend").value);
+      SP("liveShortcut", g("zva-liveShortcut").value);
+      SP("liveFlushInterval", parseInt(g("zva-liveFlushInterval").value, 10) || 2);
+      SP("liveSilenceTimeout", parseFloat(g("zva-liveSilenceTimeout").value) || 3);
+      SP("liveShowOverlay", g("zva-liveShowOverlay").checked);
+      SP("liveShowTranscript", g("zva-liveShowTranscript").checked);
+      SP("liveOverlayCorner", g("zva-liveOverlayCorner").value);
       saveTriggers(collectTriggers());
+      validate();
       mvLog("saveAllPrefs done");
     } catch (e) {
       mvLog("saveAllPrefs error: " + e);
@@ -210,23 +290,32 @@
   function init() {
     mvLog("init called");
     try {
-      document.getElementById("zva-transcriptionMode").value = P("transcriptionMode", "python");
-      document.getElementById("zva-pythonPath").value = P("pythonPath", "");
-      document.getElementById("zva-helperScriptPath").value = P("helperScriptPath", "");
-      document.getElementById("zva-customCommandPath").value = P("customCommandPath", "");
-      document.getElementById("zva-customCommandArgs").value = P("customCommandArgs", "");
-      document.getElementById("zva-whisperModel").value = P("whisperModel", "base");
-      document.getElementById("zva-silenceTimeout").value = P("silenceTimeout", 5);
-      document.getElementById("zva-skipDuplicates").checked = P("skipDuplicates", true);
-      document.getElementById("zva-logLevel").value = P("logLevel", "info");
-      document.getElementById("zva-liveMode").value = P("liveMode", "toggle");
-      document.getElementById("zva-liveMicBackend").value = P("liveMicBackend", "terminal");
-      document.getElementById("zva-liveShortcut").value = P("liveShortcut", "CmdOrCtrl+Shift+V");
-      document.getElementById("zva-liveFlushInterval").value = P("liveFlushInterval", 2);
-      document.getElementById("zva-liveSilenceTimeout").value = P("liveSilenceTimeout", 3);
-      document.getElementById("zva-liveShowOverlay").checked = P("liveShowOverlay", true) !== false;
-      captureShortcut(document.getElementById("zva-liveShortcut"));
+      const g = (id) => document.getElementById(id);
+      g("zva-enabled").checked = P("enabled", true) !== false;
+      g("zva-transcriptionMode").value = P("transcriptionMode", "python");
+      g("zva-whisperModel").value = P("whisperModel", "base");
+      ensureMenulistValue(g("zva-whisperModel"), P("whisperModel", "base"));
+      ensureMenulistValue(g("zva-language"), P("language", "auto"));
+      g("zva-pythonPath").value = P("pythonPath", "");
+      g("zva-helperScriptPath").value = P("helperScriptPath", "");
+      g("zva-customCommandPath").value = P("customCommandPath", "");
+      g("zva-customCommandArgs").value = P("customCommandArgs", "");
+      g("zva-silenceTimeout").value = P("silenceTimeout", 5);
+      g("zva-annotationTag").value = P("annotationTag", "voice-annotator");
+      g("zva-skipDuplicates").checked = P("skipDuplicates", true);
+      g("zva-logLevel").value = P("logLevel", "info");
+      g("zva-liveMode").value = P("liveMode", "toggle");
+      ensureMenulistValue(g("zva-livePartialModel"), P("livePartialModel", "base"));
+      g("zva-liveMicBackend").value = P("liveMicBackend", "helper");
+      g("zva-liveShortcut").value = P("liveShortcut", "CmdOrCtrl+Shift+V");
+      g("zva-liveFlushInterval").value = P("liveFlushInterval", 2);
+      g("zva-liveSilenceTimeout").value = P("liveSilenceTimeout", 3);
+      g("zva-liveShowOverlay").checked = P("liveShowOverlay", true) !== false;
+      g("zva-liveShowTranscript").checked = P("liveShowTranscript", true) !== false;
+      ensureMenulistValue(g("zva-liveOverlayCorner"), P("liveOverlayCorner", "top-right"));
+      captureShortcut(g("zva-liveShortcut"));
       renderTriggers();
+      validate();
       mvLog("init done");
     } catch (e) {
       mvLog("init error: " + e);
@@ -240,18 +329,72 @@
     }
   }
 
+  // ---- file pickers for trigger import/export ----
+  function pickFile(mode) {
+    const fp = Components.classes["@mozilla.org/filepicker;1"].createInstance(Components.interfaces.nsIFilePicker);
+    fp.init(window, mode === "save" ? "Export triggers" : "Import triggers",
+      mode === "save" ? Components.interfaces.nsIFilePicker.modeSave : Components.interfaces.nsIFilePicker.modeOpen);
+    fp.appendFilter("JSON", "*.json");
+    fp.defaultString = "voice-annotator-triggers.json";
+    return fp;
+  }
+
+  async function importTriggers() {
+    try {
+      const fp = pickFile("open");
+      const res = await new Promise(r => fp.open(r));
+      if (res !== Components.interfaces.nsIFilePicker.returnOK) return;
+      const text = await Zotero.File.getContentsAsync(fp.file);
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) throw new Error("Expected a JSON array of triggers");
+      const clean = parsed.filter(t => t && typeof t.phrase === "string" && t.phrase.trim())
+        .map(t => ({ phrase: t.phrase.trim(), color: t.color || COLORS[0].value }));
+      if (!clean.length) throw new Error("No valid triggers found");
+      saveTriggers(clean);
+      renderTriggers();
+      validate();
+    } catch (e) {
+      const win = Zotero.getMainWindows ? Zotero.getMainWindows()[0] : null;
+      if (win) win.alert("Import failed: " + (e.message || e));
+    }
+  }
+
+  async function exportTriggers() {
+    try {
+      const fp = pickFile("save");
+      const res = await new Promise(r => fp.open(r));
+      if (res !== Components.interfaces.nsIFilePicker.returnOK && res !== Components.interfaces.nsIFilePicker.returnReplace) return;
+      await Zotero.File.putContentsAsync(fp.file, JSON.stringify(collectTriggers(), null, 2));
+    } catch (e) {
+      const win = Zotero.getMainWindows ? Zotero.getMainWindows()[0] : null;
+      if (win) win.alert("Export failed: " + (e.message || e));
+    }
+  }
+
+  function callModule(fn, ...args) {
+    try {
+      const m = (typeof Zotero !== "undefined") && Zotero.VoiceAnnotator;
+      if (m && typeof m[fn] === "function") return m[fn](...args);
+      mvLog("module function not available: " + fn);
+    } catch (e) {
+      mvLog(fn + " failed: " + e);
+    }
+  }
+
   window.ZVAPrefs = {
     addTriggerRow,
     resetDefaults,
+    resetAll,
     saveAllPrefs,
-    checkSetup: () => {
-      try {
-        if (Zotero && Zotero.VoiceAnnotator && typeof Zotero.VoiceAnnotator.checkSetup === "function") {
-          Zotero.VoiceAnnotator.checkSetup();
-        }
-      } catch (e) {
-        dump("[ZoteroVoiceAnnotatorPrefs] checkSetup failed: " + e + "\n");
-      }
+    importTriggers,
+    exportTriggers,
+    checkSetup: () => callModule("checkSetup"),
+    testTranscription: () => callModule("testTranscription"),
+    copyDiagnostics: () => callModule("copyDiagnostics"),
+    clearModels: () => callModule("clearModels"),
+    resetOverlayPosition: () => {
+      SP("liveOverlayPos", "");
+      callModule("refreshOverlays");
     }
   };
 

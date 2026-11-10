@@ -48,7 +48,8 @@ def transcribe(args):
         segments, info = model.transcribe(
             args.audio,
             beam_size=5,
-            word_timestamps=True
+            word_timestamps=True,
+            language=(getattr(args, "language", None) or None),
         )
 
         texts = []
@@ -363,7 +364,7 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
 
 def doctor(args):
     """Report whether dependencies and a microphone are available."""
-    report = {"dependencies": {}, "microphone": {}, "ok": True}
+    report = {"dependencies": {}, "versions": {}, "microphone": {}, "cache": {}, "ok": True}
     for mod in ["numpy", "faster_whisper", "fitz", "sounddevice"]:
         try:
             __import__(mod)
@@ -371,6 +372,15 @@ def doctor(args):
         except Exception:
             report["dependencies"][mod] = False
             report["ok"] = False
+    try:
+        from importlib.metadata import version as _v
+        for pkg in ["faster-whisper", "pymupdf", "sounddevice", "numpy"]:
+            try:
+                report["versions"][pkg] = _v(pkg)
+            except Exception:
+                pass
+    except Exception:
+        pass
     try:
         import sounddevice as sd
         devices = []
@@ -380,6 +390,22 @@ def doctor(args):
         report["microphone"] = {"available": len(devices) > 0, "input_devices": devices}
     except Exception as e:
         report["microphone"] = {"available": False, "error": str(e)}
+    try:
+        base = os.path.expanduser("~/.cache/huggingface/hub")
+        total = 0
+        if os.path.isdir(base):
+            for d in os.listdir(base):
+                if d.startswith("models--Systran--faster-whisper-"):
+                    p = os.path.join(base, d)
+                    for root, _dirs, files in os.walk(p):
+                        for f in files:
+                            try:
+                                total += os.path.getsize(os.path.join(root, f))
+                            except OSError:
+                                pass
+        report["cache"] = {"path": base, "size_mb": round(total / (1024 * 1024), 1)}
+    except Exception:
+        pass
     write_output(args.output, report)
 
 
@@ -518,11 +544,19 @@ def stream(args):
     partial_size = args.model or "base"
     final_size = (getattr(args, "final_model", None) or "").strip() or partial_size
 
+    def model_cached(size):
+        """Best-effort check whether a faster-whisper model is already downloaded."""
+        try:
+            base = os.path.expanduser("~/.cache/huggingface/hub")
+            return os.path.isdir(os.path.join(base, "models--Systran--faster-whisper-" + size))
+        except Exception:
+            return True
+
     try:
-        emit({"type": "loading", "model": partial_size})
+        emit({"type": "loading", "model": partial_size, "download": not model_cached(partial_size)})
         partial_model = WhisperModel(partial_size, device=device, compute_type=compute_type, cpu_threads=4)
         if final_size != partial_size:
-            emit({"type": "loading", "model": final_size})
+            emit({"type": "loading", "model": final_size, "download": not model_cached(final_size)})
             final_model = WhisperModel(final_size, device=device, compute_type=compute_type, cpu_threads=4)
         else:
             final_model = partial_model
@@ -563,6 +597,7 @@ def stream(args):
             segments, _info = model.transcribe(
                 audio, beam_size=beam, word_timestamps=True,
                 condition_on_previous_text=False, vad_filter=True,
+                language=(getattr(args, "language", None) or None),
             )
         except Exception as e:
             emit({"type": "error", "error": f"Transcription error: {e}"})
@@ -677,6 +712,7 @@ def main():
     transcribe_parser = subparsers.add_parser("transcribe", help="Transcribe audio file")
     transcribe_parser.add_argument("--audio", required=True, help="Path to audio file")
     transcribe_parser.add_argument("--model", default="base", help="Whisper model size")
+    transcribe_parser.add_argument("--language", default=None, help="Language code (omit for auto)")
     transcribe_parser.add_argument("--output", help="Output JSON file path")
 
     # Match subcommand
@@ -697,6 +733,7 @@ def main():
     # Stream subcommand (live microphone transcription)
     stream_parser = subparsers.add_parser("stream", help="Live microphone transcription (JSONL output)")
     stream_parser.add_argument("--model", default="base", help="Fast model for interim partials")
+    stream_parser.add_argument("--language", default=None, help="Language code (omit for auto)")
     stream_parser.add_argument("--final-model", default=None, help="Accurate model for finalized utterances")
     stream_parser.add_argument("--flush-interval", type=float, default=2.0, help="Seconds between transcription flushes")
     stream_parser.add_argument("--min-chunk", type=float, default=0.5, help="Minimum seconds of new audio before flushing")

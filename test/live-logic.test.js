@@ -6,7 +6,7 @@ const path = require("path");
 
 const PDF = path.join(__dirname, "fixture.pdf");
 const HELPER = path.join(__dirname, "..", "scripts", "zaa-helper.py");
-const PY = "/usr/bin/python3";
+const PY = process.env.ZVA_PYTHON || "/usr/bin/python3";
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) console.log("  ok  ", name);

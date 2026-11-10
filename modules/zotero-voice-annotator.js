@@ -28,6 +28,8 @@ const VoiceAnnotator = {
     lastRead: 0,
     streamDone: false,
     polling: false,          // guards against overlapping poll invocations
+    lastAnnotationID: null,  // id of the most recent annotation (for undo)
+    prefObservers: [],       // Symbols to unregister on shutdown
     toolbarButtons: [],      // [{ reader, button }]
     overlayDocs: []          // iframe documents that received an overlay
   },
@@ -89,6 +91,31 @@ const VoiceAnnotator = {
     }
   },
 
+  isEnabled() {
+    try {
+      return Zotero.Prefs.get("extensions.zotero-voice-annotator.enabled", true) !== false;
+    } catch (e) {
+      return true;
+    }
+  },
+
+  getLanguage() {
+    try {
+      const lang = Zotero.Prefs.get("extensions.zotero-voice-annotator.language", true);
+      return (lang && lang !== "auto") ? lang : null;
+    } catch (e) {
+      return null;
+    }
+  },
+
+  getAnnotationTag() {
+    try {
+      return (Zotero.Prefs.get("extensions.zotero-voice-annotator.annotationTag", true) || "").trim();
+    } catch (e) {
+      return "";
+    }
+  },
+
   formatLogArg(a) {
     if (a && (a.message || a.stack)) {
       const parts = [];
@@ -143,6 +170,52 @@ const VoiceAnnotator = {
     // PDF reader integration (live voice annotation)
     this.live.queue = Promise.resolve();
     this.registerReaderIntegration();
+    this.registerPrefObservers();
+    this.maybeFirstRun();
+  },
+
+  // Keep overlay/reader UI in sync when relevant prefs change.
+  registerPrefObservers() {
+    if (!Zotero.Prefs || typeof Zotero.Prefs.registerObserver !== "function") return;
+    this.live.prefObservers = this.live.prefObservers || [];
+    const keys = [
+      "liveShortcut", "liveShowOverlay", "liveShowTranscript", "liveOverlayCorner",
+      "triggers", "livePartialModel", "liveMicBackend", "enabled"
+    ];
+    for (const key of keys) {
+      try {
+        const sym = Zotero.Prefs.registerObserver(
+          "extensions.zotero-voice-annotator." + key,
+          () => { try { this.refreshOverlays(); } catch (e) {} },
+          true
+        );
+        if (sym) this.live.prefObservers.push(sym);
+      } catch (e) {
+        this.log("debug", "registerPrefObservers:", e.message);
+      }
+    }
+  },
+
+  maybeFirstRun() {
+    try {
+      if (Zotero.Prefs.get("extensions.zotero-voice-annotator.setupDone", true)) return;
+      Zotero.Prefs.set("extensions.zotero-voice-annotator.setupDone", true, true);
+      setTimeout(() => {
+        try {
+          const win = Zotero.getMainWindows()[0];
+          if (!win) return;
+          Zotero.alert(win, "Zotero Voice Annotator — Welcome",
+            "Welcome! To get started:\n\n" +
+            "1. Install Python packages:  pip install faster-whisper pymupdf sounddevice\n" +
+            "2. Preferences → Voice Annotator → Check Setup (verifies packages + microphone)\n" +
+            "3. On macOS, allow microphone access when prompted\n\n" +
+            "Batch: right-click an audio attachment → Transcribe and Annotate.\n" +
+            "Live: open a PDF, press the mic button or your shortcut.");
+        } catch (e) {}
+      }, 3000);
+    } catch (e) {
+      this.log("debug", "maybeFirstRun:", e.message);
+    }
   },
 
   // One-time migration of preferences saved under the old
@@ -162,6 +235,8 @@ const VoiceAnnotator = {
       liveMode: "toggle",
       liveShortcut: "CmdOrCtrl+Shift+V",
       liveShowOverlay: true,
+      liveShowTranscript: true,
+      liveOverlayCorner: "top-right",
       liveFlushInterval: 2,
       livePartialModel: "base",
       liveSilenceTimeout: 3,
@@ -281,6 +356,10 @@ const VoiceAnnotator = {
   shutdown() {
     this.log("info", "Shutting down Zotero Voice Annotator plugin");
     this.unregisterMenus();
+    for (const sym of this.live.prefObservers || []) {
+      try { Zotero.Prefs.unregisterObserver(sym); } catch (e) {}
+    }
+    this.live.prefObservers = [];
     // Stop any active live capture and remove reader UI
     if (this.live.active || this.live.capturing) {
       this.stopCapture(true).catch(e => this.log("warn", "Live shutdown:", e));
@@ -454,13 +533,32 @@ const VoiceAnnotator = {
     minimize.title = "Minimize";
     minimize.style.cssText =
       "background: transparent; color: #fff; border: none; cursor: pointer; font-size: 14px; line-height: 1;";
+    const undo = doc.createElement("button");
+    undo.textContent = "↶";
+    undo.title = "Undo last annotation";
+    undo.style.cssText =
+      "background: transparent; color: #fff; border: none; cursor: pointer; font-size: 13px; line-height: 1; margin-right: 6px;";
+    undo.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.undoLastAnnotation();
+    });
+    const btns = doc.createElement("span");
+    btns.style.cssText = "display: flex; align-items: center;";
+    btns.appendChild(undo);
+    btns.appendChild(minimize);
     header.appendChild(title);
-    header.appendChild(minimize);
+    header.appendChild(btns);
 
     const status = doc.createElement("div");
     status.id = "zva-overlay-status";
     status.style.cssText = "padding: 4px 8px; font-weight: 600; border-bottom: 1px solid #eee;";
     status.textContent = "Listening…";
+
+    const transcript = doc.createElement("div");
+    transcript.id = "zva-overlay-transcript";
+    transcript.style.cssText =
+      "padding: 4px 8px; font-style: italic; color: #555; border-bottom: 1px solid #eee; max-height: 54px; overflow: hidden; display: none;";
 
     const list = doc.createElement("div");
     list.id = "zva-overlay-triggers";
@@ -468,6 +566,7 @@ const VoiceAnnotator = {
 
     overlay.appendChild(header);
     overlay.appendChild(status);
+    overlay.appendChild(transcript);
     overlay.appendChild(list);
     doc.body.appendChild(overlay);
     if (!this.live.overlayDocs.includes(doc)) this.live.overlayDocs.push(doc);
@@ -493,21 +592,85 @@ const VoiceAnnotator = {
     const pos = this.getOverlayPos();
     if (pos && typeof pos.x === "number") {
       overlay.style.right = "auto";
+      overlay.style.bottom = "auto";
       overlay.style.left = pos.x + "px";
       overlay.style.top = pos.y + "px";
-    } else {
-      // Default to the top-right corner of the PDF view, just below the
-      // reader's 41px toolbar so we don't sit on top of it.
-      let top = 46;
+      return;
+    }
+    // Default to the configured corner of the PDF view.
+    let toolbarH = 41;
+    try {
+      const toolbar = doc && doc.querySelector(".toolbar");
+      if (toolbar) {
+        const h = toolbar.getBoundingClientRect().height;
+        if (h > 0) toolbarH = h;
+      }
+    } catch (e) {}
+    let corner = "top-right";
+    try {
+      corner = Zotero.Prefs.get("extensions.zotero-voice-annotator.liveOverlayCorner", true) || "top-right";
+    } catch (e) {}
+    const top = (toolbarH + 5) + "px";
+    overlay.style.top = corner.startsWith("top") ? top : "auto";
+    overlay.style.bottom = corner.startsWith("bottom") ? "16px" : "auto";
+    overlay.style.left = corner.endsWith("left") ? "16px" : "auto";
+    overlay.style.right = corner.endsWith("right") ? "16px" : "auto";
+  },
+
+  // Show the most recent recognized words in the overlay (if enabled).
+  updateOverlayTranscript(text) {
+    const doc = this.getReaderDoc(this.live.reader);
+    if (!doc) return;
+    const el = doc.getElementById("zva-overlay-transcript");
+    if (!el) return;
+    const show = Zotero.Prefs.get("extensions.zotero-voice-annotator.liveShowTranscript", true) !== false;
+    if (!show || !text) {
+      el.style.display = "none";
+      return;
+    }
+    el.style.display = "";
+    el.textContent = text;
+  },
+
+  // Re-apply overlay preferences (triggers, position, visibility, transcript)
+  // to all open readers without reopening them.
+  refreshOverlays() {
+    for (const tb of this.live.toolbarButtons) {
       try {
-        const toolbar = doc && doc.querySelector(".toolbar");
-        if (toolbar) {
-          const h = toolbar.getBoundingClientRect().height;
-          if (h > 0) top = h + 5;
+        const doc = this.getReaderDoc(tb.reader);
+        if (!doc) continue;
+        const show = Zotero.Prefs.get("extensions.zotero-voice-annotator.liveShowOverlay", true) !== false;
+        const overlay = doc.getElementById("zva-overlay");
+        if (!show) {
+          if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+          continue;
         }
-      } catch (e) {}
-      overlay.style.right = "16px";
-      overlay.style.top = top + "px";
+        const ov = overlay || this.createLiveOverlay(tb.reader, doc);
+        if (ov) {
+          this.renderOverlayTriggers(ov, doc);
+          this.positionOverlay(ov, doc);
+        }
+      } catch (e) {
+        this.log("debug", "refreshOverlays:", e.message);
+      }
+    }
+  },
+
+  async undoLastAnnotation() {
+    const id = this.live.lastAnnotationID;
+    if (!id) {
+      this.log("info", "Undo: no recent annotation");
+      return;
+    }
+    try {
+      const item = Zotero.Items.get(id);
+      if (item) {
+        await item.eraseTx();
+        this.log("info", "Undo: removed annotation", id);
+      }
+      this.live.lastAnnotationID = null;
+    } catch (e) {
+      this.log("error", "Undo failed:", e);
     }
   },
 
@@ -642,11 +805,12 @@ const VoiceAnnotator = {
   attachShortcutHandler(reader, doc) {
     if (!doc || doc._mvShortcutAttached) return;
     doc._mvShortcutAttached = true;
-    const shortcut = this.parseShortcut(this.getLiveShortcut());
-    if (!shortcut) return;
 
     doc.addEventListener("keydown", (e) => {
       if (e.repeat) return;
+      // Re-read the pref each time so shortcut changes apply without reopening.
+      const shortcut = this.parseShortcut(this.getLiveShortcut());
+      if (!shortcut) return;
       const t = e.target;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       if (!this.matchesShortcut(e, shortcut)) return;
@@ -661,6 +825,8 @@ const VoiceAnnotator = {
     }, true);
 
     doc.addEventListener("keyup", (e) => {
+      const shortcut = this.parseShortcut(this.getLiveShortcut());
+      if (!shortcut) return;
       const t = e.target;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       if (!this.matchesShortcut(e, shortcut)) return;
@@ -727,6 +893,11 @@ const VoiceAnnotator = {
   },
 
   async enterLive(reader) {
+    if (!this.isEnabled()) {
+      const win = Zotero.getMainWindows()[0];
+      Zotero.alert(win, "Zotero Voice Annotator", "The plugin is disabled. Enable it in Preferences → Voice Annotator.");
+      return;
+    }
     if (!reader || !reader.itemID) {
       const win = Zotero.getMainWindows()[0];
       Zotero.alert(win, "Zotero Voice Annotator", "Open a PDF in the reader to start live annotation.");
@@ -836,16 +1007,26 @@ const VoiceAnnotator = {
     }, 60000);
   },
 
-  async spawnStreamDirect(model, flushInterval) {
-    const pythonPath = this.getPythonPath();
+  buildStreamArgv(model, flushInterval) {
     const helperPath = this.getHelperScriptPath();
+    const partial = Zotero.Prefs.get("extensions.zotero-voice-annotator.livePartialModel", true) || "base";
     const args = [
       helperPath, "stream",
-      "--model", model,
+      "--model", partial,
+      "--final-model", model,
       "--flush-interval", String(flushInterval),
+      "--pause", String(this.getLiveSilenceTimeout()),
       "--stop-file", this.live.stopFilePath,
       "--output-file", this.live.streamOutPath
     ];
+    const lang = this.getLanguage();
+    if (lang) args.push("--language", lang);
+    return args;
+  },
+
+  async spawnStreamDirect(model, flushInterval) {
+    const pythonPath = this.getPythonPath();
+    const args = this.buildStreamArgv(model, flushInterval);
     this.log("info", "Starting live capture (direct):", pythonPath, args.join(" "));
     this.live.processPromise = this.runCommandAsync(pythonPath, args);
     this.live.processPromise.catch(e => this.log("warn", "Live stream process error:", e.message));
@@ -853,15 +1034,9 @@ const VoiceAnnotator = {
 
   async spawnStreamViaTerminal(model, flushInterval) {
     const pythonPath = this.getPythonPath();
-    const helperPath = this.getHelperScriptPath();
     const sq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
-    const cmd = [
-      sq(pythonPath), sq(helperPath), "stream",
-      "--model", sq(model),
-      "--flush-interval", String(flushInterval),
-      "--stop-file", sq(this.live.stopFilePath),
-      "--output-file", sq(this.live.streamOutPath)
-    ].join(" ") + " >/dev/null 2>&1; exit";
+    const argv = [pythonPath, ...this.buildStreamArgv(model, flushInterval)];
+    const cmd = argv.map(sq).join(" ") + " >/dev/null 2>&1; exit";
 
     // Escape for the AppleScript double-quoted string
     const asEsc = cmd.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
@@ -923,6 +1098,13 @@ const VoiceAnnotator = {
       } else {
         lines.push("Microphone: ✗ " + (mic.error || "no input device found"));
       }
+      if (report.versions && Object.keys(report.versions).length) {
+        lines.push("");
+        lines.push("Versions: " + Object.entries(report.versions).map(([k, v]) => `${k} ${v}`).join(", "));
+      }
+      if (report.cache && report.cache.size_mb !== undefined) {
+        lines.push(`Model cache: ${report.cache.size_mb} MB`);
+      }
       lines.push("");
       lines.push(report.ok ? "Looks good." : "Install missing Python packages: pip install faster-whisper pymupdf sounddevice");
       const win = Zotero.getMainWindows()[0];
@@ -932,6 +1114,103 @@ const VoiceAnnotator = {
       this.log("error", "Setup check failed:", e);
       const win = Zotero.getMainWindows()[0];
       if (win) Zotero.alert(win, "Zotero Voice Annotator — Setup Check", "Setup check failed:\n\n" + (e.message || String(e)));
+    }
+  },
+
+  async testTranscription() {
+    const win = Zotero.getMainWindows()[0];
+    const info = (m) => { if (win) Zotero.alert(win, "Zotero Voice Annotator — Transcription Test", m); };
+    try {
+      if (this.live.capturing) { info("Stop live annotation first."); return; }
+      const pythonPath = this.getPythonPath();
+      const model = Zotero.Prefs.get("extensions.zotero-voice-annotator.whisperModel", true) || "base";
+      const tmp = Zotero.getTempDirectory();
+      const outFile = tmp.clone(); outFile.append("zva_test_" + Zotero.Utilities.randomString(6) + ".jsonl");
+      const stopFile = tmp.clone(); stopFile.append("zva_test_stop_" + Zotero.Utilities.randomString(6) + ".txt");
+      const savedOut = this.live.streamOutPath, savedStop = this.live.stopFilePath;
+      this.live.streamOutPath = outFile.path; this.live.stopFilePath = stopFile.path;
+      const args = this.buildStreamArgv(model, 2);
+      this.live.streamOutPath = savedOut; this.live.stopFilePath = savedStop;
+
+      const backend = this.getLiveMicBackend();
+      let processPromise;
+      if (backend === "helper") {
+        const appPath = await this.ensureMicHelper();
+        await Zotero.File.putContentsAsync(Zotero.File.pathToFile(this.getMicHelperCommandPath()), [pythonPath, ...args].join("\n"));
+        processPromise = this.runCommandAsync("/bin/sh", ["-c", "/usr/bin/open " + this.escapeShellArg(appPath) + " >/dev/null 2>&1"]);
+      } else {
+        processPromise = this.runCommandAsync(pythonPath, args);
+      }
+      processPromise.catch(() => {});
+      await Zotero.Promise.delay(4500);
+      await Zotero.File.putContentsAsync(Zotero.File.pathToFile(stopFile.path), "stop");
+      await Zotero.Promise.delay(4500);
+      let transcript = "";
+      try {
+        const text = await Zotero.File.getContentsAsync(outFile.path);
+        for (const line of text.split("\n")) {
+          if (!line.trim()) continue;
+          const o = JSON.parse(line);
+          if (o.type === "utterance" && Array.isArray(o.words)) {
+            transcript += (transcript ? " " : "") + o.words.map(w => w.word).join(" ");
+          } else if (o.type === "error") {
+            transcript += "\nERROR: " + o.error;
+          }
+        }
+      } catch (e) { /* no output */ }
+      try { outFile.remove(false); } catch (e) {}
+      try { stopFile.remove(false); } catch (e) {}
+      info(transcript ? "Heard: " + transcript : "No speech detected in ~4 seconds. Check the microphone via Check Setup.");
+    } catch (e) {
+      info("Test failed: " + (e.message || String(e)));
+    }
+  },
+
+  async copyDiagnostics() {
+    try {
+      const pythonPath = this.getPythonPath();
+      const helperPath = this.getHelperScriptPath();
+      const tmpFile = Zotero.getTempDirectory();
+      tmpFile.append("zva_diag.json");
+      tmpFile.createUnique(Components.interfaces.nsIFile.NORMAL_FILE_TYPE, 0o666);
+      await this.runCommand(pythonPath, [helperPath, "doctor", "--output", tmpFile.path]);
+      const output = await Zotero.File.getContentsAsync(tmpFile);
+      tmpFile.remove(false);
+      const header = `Zotero Voice Annotator diagnostics\nPython: ${pythonPath}\nHelper: ${helperPath}\nPlatform: ${Zotero.isMac ? "macOS" : Zotero.isWin ? "Windows" : "Linux"}\n\n`;
+      const text = header + output;
+      const clipboard = Components.classes["@mozilla.org/widget/clipboardhelper;1"]
+        .getService(Components.interfaces.nsIClipboardHelper);
+      clipboard.copyString(text);
+      const win = Zotero.getMainWindows()[0];
+      if (win) Zotero.alert(win, "Zotero Voice Annotator", "Diagnostics copied to the clipboard.");
+    } catch (e) {
+      const win = Zotero.getMainWindows()[0];
+      if (win) Zotero.alert(win, "Zotero Voice Annotator", "Could not gather diagnostics: " + (e.message || String(e)));
+    }
+  },
+
+  async clearModels() {
+    const win = Zotero.getMainWindows()[0];
+    if (win && !win.confirm("Delete all downloaded Whisper models? They will be re-downloaded on next use.")) return;
+    try {
+      const dirs = Components.classes["@mozilla.org/file/directory_service;1"]
+        .getService(Components.interfaces.nsIProperties).get("Home", Components.interfaces.nsIFile);
+      dirs.append(".cache");
+      dirs.append("huggingface");
+      dirs.append("hub");
+      if (!dirs.exists()) return;
+      const entries = dirs.directoryEntries;
+      const toRemove = [];
+      while (entries.hasMoreElements()) {
+        const entry = entries.getNext().QueryInterface(Components.interfaces.nsIFile);
+        if (entry.leafName.startsWith("models--Systran--faster-whisper-")) toRemove.push(entry);
+      }
+      for (const e of toRemove) { try { e.remove(true); } catch (err) { this.log("warn", "clearModels:", err.message); } }
+      this.log("info", `Cleared ${toRemove.length} model(s)`);
+      if (win) Zotero.alert(win, "Zotero Voice Annotator", `Removed ${toRemove.length} downloaded model(s).`);
+    } catch (e) {
+      const win2 = Zotero.getMainWindows()[0];
+      if (win2) Zotero.alert(win2, "Zotero Voice Annotator", "Could not clear models: " + (e.message || String(e)));
     }
   },
 
@@ -1079,16 +1358,7 @@ const VoiceAnnotator = {
   async spawnStreamViaHelper(model, flushInterval) {
     const appPath = await this.ensureMicHelper();
     const pythonPath = this.getPythonPath();
-    const helperPath = this.getHelperScriptPath();
-    const argv = [
-      pythonPath, helperPath, "stream",
-      "--model", (Zotero.Prefs.get("extensions.zotero-voice-annotator.livePartialModel", true) || "base"),
-      "--final-model", model,
-      "--flush-interval", String(flushInterval),
-      "--pause", String(this.getLiveSilenceTimeout()),
-      "--stop-file", this.live.stopFilePath,
-      "--output-file", this.live.streamOutPath
-    ];
+    const argv = [pythonPath, ...this.buildStreamArgv(model, flushInterval)];
 
     // Write the command file the helper reads on launch (nsIFile.launch()
     // can't pass command-line arguments).
@@ -1265,8 +1535,15 @@ const VoiceAnnotator = {
       return;
     }
     if (obj.type === "loading") {
-      this.log("info", `Live: loading model '${obj.model || ""}'…`);
-      this.updateLiveOverlayForReader(this.live.reader, "loading");
+      this.log("info", `Live: loading model '${obj.model || ""}'${obj.download ? " (downloading)" : ""}…`);
+      const doc = this.getReaderDoc(this.live.reader);
+      if (doc) {
+        const el = doc.getElementById("zva-overlay-status");
+        if (el) {
+          el.textContent = obj.download ? `Downloading ${obj.model}…` : "Loading model…";
+          el.style.color = "#3498db";
+        }
+      }
     } else if (obj.type === "ready") {
       this.log("info", "Live capture ready");
       this.live.streamReady = true;
@@ -1280,6 +1557,8 @@ const VoiceAnnotator = {
       // logic uses the accurate "utterance" events.
       if (Array.isArray(obj.words) && obj.words.length > 0) {
         this.log("debug", `Live: partial +${obj.words.length} words`);
+        const text = obj.words.map(w => w.word).join(" ");
+        this.updateOverlayTranscript(text);
         this.updateLiveOverlayForReader(this.live.reader, "processing");
       }
     } else if (obj.type === "utterance") {
@@ -1295,6 +1574,7 @@ const VoiceAnnotator = {
         }
         this.live.lastWordTime = Date.now();
         this.log("info", `Live: utterance +${obj.words.length} words (total ${this.live.words.length})`);
+        this.updateOverlayTranscript(obj.words.map(w => w.word).join(" "));
         // A complete utterance is the natural boundary: resolve pending
         // triggers deterministically (no wall-clock timing heuristics).
         this.processStreamWords(true);
@@ -1629,6 +1909,10 @@ const VoiceAnnotator = {
   },
 
   async handleTranscribeCommand(window, processAll) {
+    if (!this.isEnabled()) {
+      window.alert("Zotero Voice Annotator is disabled. Enable it in Preferences → Voice Annotator.");
+      return;
+    }
     const items = window.ZoteroPane.getSelectedItems();
     const audioItems = this.getAudioAttachmentsFromItems(items);
     if (audioItems.length === 0) {
@@ -1777,6 +2061,8 @@ const VoiceAnnotator = {
     tmpFile.createUnique(Components.interfaces.nsIFile.NORMAL_FILE_TYPE, 0o666);
 
     const args = [helperPath, "transcribe", "--audio", audioPath, "--model", model, "--output", tmpFile.path];
+    const lang = this.getLanguage();
+    if (lang) args.push("--language", lang);
     this.log("debug", "Running:", pythonPath, args.join(" "));
 
     await this.runCommand(pythonPath, args);
@@ -2476,6 +2762,8 @@ const VoiceAnnotator = {
         rects: position.rects
       }
     };
+    const tag = this.getAnnotationTag();
+    if (tag) json.tags = [{ name: tag }];
 
     this.log("debug", "Creating annotation:", JSON.stringify(json));
 
@@ -2488,6 +2776,8 @@ const VoiceAnnotator = {
       } else {
         annotation = await Zotero.Annotations.saveFromJSON(pdfItem, json);
       }
+      // Remember the last annotation so the overlay's Undo button can remove it.
+      if (annotation && annotation.id) this.live.lastAnnotationID = annotation.id;
       this.log("info", "Created annotation:", annotation?.key || annotation?.id || "unknown");
       return annotation;
     } catch (err) {

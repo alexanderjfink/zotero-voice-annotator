@@ -114,10 +114,27 @@ Open **Zotero Preferences → Voice Annotator** to change:
 - **Two-tier transcription**: live mode uses a fast model for interim feedback and an accurate model (your Whisper Model) to finalize each utterance, so words are responsive while the final annotation uses the best transcript.
 - Silent audio is skipped automatically, so live mode doesn't burn CPU between annotations — Zotero stays responsive.
 - **Accuracy vs speed**: `small` is the sweet spot on CPU. `base` is roughly 2–3× faster but noticeably less accurate; `small.en` (English only) is the best accuracy/speed trade for English reading; `medium` is too slow for live on CPU.
-- **Setup check**: Preferences → Voice Annotator → **Check Setup** verifies the Python packages and microphone.
-- **Show Trigger Word Overlay**: show/hide the trigger + status overlay in the PDF reader during live annotation.
-- **Python Path**: path to the Python interpreter if Zotero doesn't use the right one.
-- **Log Level**: how much detail to write to the Zotero debug log.
+- **Model download**: the first use of a model downloads it; the overlay shows "Downloading …" while that happens.
+
+### Setup & diagnostics
+
+Preferences → Voice Annotator offers:
+
+- **Check Setup** — verifies the Python packages (with versions), the microphone, and model cache size.
+- **Test Transcription (3s)** — records ~4 seconds and shows what was transcribed.
+- **Copy Diagnostics** — copies an environment report to the clipboard for support.
+- **Clear Downloaded Models** — frees disk used by Whisper models (they re-download on next use).
+
+### More settings
+
+- **Enable/Disable** — a master switch; disables the menus and live mode.
+- **Language** — auto-detect or a fixed language (improves speed and accuracy; use `.en` models for English only).
+- **Annotation Tag** — tag created annotations (default `voice-annotator`).
+- **Trigger import/export** — share trigger sets as JSON.
+- **Overlay corner / show transcript / reset position** — customize the reader overlay; a ↶ button undoes the last annotation.
+- **Live Partial Model** — the fast model used for interim words.
+
+Note: the preferences UI is currently English-only; the Whisper `.en` models are the main localization lever. GPU acceleration uses CUDA if available; Apple Silicon runs on CPU (Metal is not yet supported).
 
 ## Building from source
 
