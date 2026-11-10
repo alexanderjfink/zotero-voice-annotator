@@ -192,7 +192,7 @@
   // Reset EVERYTHING to defaults.
   function resetAll() {
     const win = Zotero.getMainWindows ? Zotero.getMainWindows()[0] : null;
-    const ok = !win || win.confirm("Reset ALL Zotero Voice Annotator settings to defaults?");
+    const ok = !win || win.confirm("Reset ALL Voice Annotator settings to defaults?");
     if (!ok) return;
     try {
       const defaults = {

@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "name": "Zotero Voice Annotator",
+  "name": "Voice Annotator",
   "version": "1.2.0",
   "description": "Transcribe audio recordings and create PDF highlights from spoken quotes. Includes live voice annotation in the PDF reader.",
   "author": "Alexander Fink",

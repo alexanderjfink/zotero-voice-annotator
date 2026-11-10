@@ -204,7 +204,7 @@ const VoiceAnnotator = {
         try {
           const win = Zotero.getMainWindows()[0];
           if (!win) return;
-          Zotero.alert(win, "Zotero Voice Annotator — Welcome",
+          Zotero.alert(win, "Voice Annotator — Welcome",
             "Welcome! To get started:\n\n" +
             "1. Install Python packages:  pip install faster-whisper pymupdf sounddevice\n" +
             "2. Preferences → Voice Annotator → Check Setup (verifies packages + microphone)\n" +
@@ -405,7 +405,7 @@ const VoiceAnnotator = {
     // Single-item action: right-click on an audio attachment
     const annotateOne = doc.createXULElement("menuitem");
     annotateOne.id = "zva-annotate-one";
-    annotateOne.setAttribute("label", "Zotero Voice Annotator: Transcribe and Annotate");
+    annotateOne.setAttribute("label", "Voice Annotator: Transcribe and Annotate");
     annotateOne.addEventListener("command", () => this.handleTranscribeCommand(window, false));
     itemMenu.appendChild(annotateOne);
     this.menuItems.push(annotateOne);
@@ -413,7 +413,7 @@ const VoiceAnnotator = {
     // Bulk action: right-click on a source (or selection with multiple audio attachments)
     const annotateAll = doc.createXULElement("menuitem");
     annotateAll.id = "zva-annotate-all";
-    annotateAll.setAttribute("label", "Zotero Voice Annotator: Transcribe and Annotate All");
+    annotateAll.setAttribute("label", "Voice Annotator: Transcribe and Annotate All");
     annotateAll.addEventListener("command", () => this.handleTranscribeCommand(window, true));
     itemMenu.appendChild(annotateAll);
     this.menuItems.push(annotateAll);
@@ -488,7 +488,7 @@ const VoiceAnnotator = {
     const button = doc.createElement("button");
     button.id = "zva-toggle-button";
     button.className = "toolbar-button";
-    button.title = "Zotero Voice Annotator: Live Voice Annotation";
+    button.title = "Voice Annotator: Live Voice Annotation";
     button.textContent = "🎙";
     button.style.fontSize = "13px";
     button.style.cursor = "pointer";
@@ -527,7 +527,7 @@ const VoiceAnnotator = {
       "background: #2c3e50; color: #fff; border-radius: 5px 5px 0 0; cursor: move; font-weight: 600;" +
       "-moz-window-dragging: no-drag;";
     const title = doc.createElement("span");
-    title.textContent = "Zotero Voice Annotator";
+    title.textContent = "Voice Annotator";
     const minimize = doc.createElement("button");
     minimize.textContent = "–";
     minimize.title = "Minimize";
@@ -895,12 +895,12 @@ const VoiceAnnotator = {
   async enterLive(reader) {
     if (!this.isEnabled()) {
       const win = Zotero.getMainWindows()[0];
-      Zotero.alert(win, "Zotero Voice Annotator", "The plugin is disabled. Enable it in Preferences → Voice Annotator.");
+      Zotero.alert(win, "Voice Annotator", "The plugin is disabled. Enable it in Preferences → Voice Annotator.");
       return;
     }
     if (!reader || !reader.itemID) {
       const win = Zotero.getMainWindows()[0];
-      Zotero.alert(win, "Zotero Voice Annotator", "Open a PDF in the reader to start live annotation.");
+      Zotero.alert(win, "Voice Annotator", "Open a PDF in the reader to start live annotation.");
       return;
     }
     if (this.live.active) return;
@@ -1108,18 +1108,18 @@ const VoiceAnnotator = {
       lines.push("");
       lines.push(report.ok ? "Looks good." : "Install missing Python packages: pip install faster-whisper pymupdf sounddevice");
       const win = Zotero.getMainWindows()[0];
-      if (win) Zotero.alert(win, "Zotero Voice Annotator — Setup Check", lines.join("\n"));
+      if (win) Zotero.alert(win, "Voice Annotator — Setup Check", lines.join("\n"));
       this.log("info", "Setup check:", JSON.stringify(report));
     } catch (e) {
       this.log("error", "Setup check failed:", e);
       const win = Zotero.getMainWindows()[0];
-      if (win) Zotero.alert(win, "Zotero Voice Annotator — Setup Check", "Setup check failed:\n\n" + (e.message || String(e)));
+      if (win) Zotero.alert(win, "Voice Annotator — Setup Check", "Setup check failed:\n\n" + (e.message || String(e)));
     }
   },
 
   async testTranscription() {
     const win = Zotero.getMainWindows()[0];
-    const info = (m) => { if (win) Zotero.alert(win, "Zotero Voice Annotator — Transcription Test", m); };
+    const info = (m) => { if (win) Zotero.alert(win, "Voice Annotator — Transcription Test", m); };
     try {
       if (this.live.capturing) { info("Stop live annotation first."); return; }
       const pythonPath = this.getPythonPath();
@@ -1176,16 +1176,16 @@ const VoiceAnnotator = {
       await this.runCommand(pythonPath, [helperPath, "doctor", "--output", tmpFile.path]);
       const output = await Zotero.File.getContentsAsync(tmpFile);
       tmpFile.remove(false);
-      const header = `Zotero Voice Annotator diagnostics\nPython: ${pythonPath}\nHelper: ${helperPath}\nPlatform: ${Zotero.isMac ? "macOS" : Zotero.isWin ? "Windows" : "Linux"}\n\n`;
+      const header = `Voice Annotator diagnostics\nPython: ${pythonPath}\nHelper: ${helperPath}\nPlatform: ${Zotero.isMac ? "macOS" : Zotero.isWin ? "Windows" : "Linux"}\n\n`;
       const text = header + output;
       const clipboard = Components.classes["@mozilla.org/widget/clipboardhelper;1"]
         .getService(Components.interfaces.nsIClipboardHelper);
       clipboard.copyString(text);
       const win = Zotero.getMainWindows()[0];
-      if (win) Zotero.alert(win, "Zotero Voice Annotator", "Diagnostics copied to the clipboard.");
+      if (win) Zotero.alert(win, "Voice Annotator", "Diagnostics copied to the clipboard.");
     } catch (e) {
       const win = Zotero.getMainWindows()[0];
-      if (win) Zotero.alert(win, "Zotero Voice Annotator", "Could not gather diagnostics: " + (e.message || String(e)));
+      if (win) Zotero.alert(win, "Voice Annotator", "Could not gather diagnostics: " + (e.message || String(e)));
     }
   },
 
@@ -1207,10 +1207,10 @@ const VoiceAnnotator = {
       }
       for (const e of toRemove) { try { e.remove(true); } catch (err) { this.log("warn", "clearModels:", err.message); } }
       this.log("info", `Cleared ${toRemove.length} model(s)`);
-      if (win) Zotero.alert(win, "Zotero Voice Annotator", `Removed ${toRemove.length} downloaded model(s).`);
+      if (win) Zotero.alert(win, "Voice Annotator", `Removed ${toRemove.length} downloaded model(s).`);
     } catch (e) {
       const win2 = Zotero.getMainWindows()[0];
-      if (win2) Zotero.alert(win2, "Zotero Voice Annotator", "Could not clear models: " + (e.message || String(e)));
+      if (win2) Zotero.alert(win2, "Voice Annotator", "Could not clear models: " + (e.message || String(e)));
     }
   },
 
@@ -1381,7 +1381,7 @@ const VoiceAnnotator = {
     try {
       const win = Zotero.getMainWindows()[0];
       if (win) {
-        Zotero.alert(win, "Zotero Voice Annotator", msg);
+        Zotero.alert(win, "Voice Annotator", msg);
       }
     } catch (e) {
       this.log("debug", "alertLiveError:", e.message);
@@ -1816,8 +1816,8 @@ const VoiceAnnotator = {
         if (!isThisReader) continue;
       }
       tb.button.title = active
-        ? "Zotero Voice Annotator: Stop Live Annotation"
-        : "Zotero Voice Annotator: Live Voice Annotation";
+        ? "Voice Annotator: Stop Live Annotation"
+        : "Voice Annotator: Live Voice Annotation";
       tb.button.style.background = active ? "#2ecc71" : "";
     }
   },
@@ -1910,7 +1910,7 @@ const VoiceAnnotator = {
 
   async handleTranscribeCommand(window, processAll) {
     if (!this.isEnabled()) {
-      window.alert("Zotero Voice Annotator is disabled. Enable it in Preferences → Voice Annotator.");
+      window.alert("Voice Annotator is disabled. Enable it in Preferences → Voice Annotator.");
       return;
     }
     const items = window.ZoteroPane.getSelectedItems();
@@ -1924,7 +1924,7 @@ const VoiceAnnotator = {
     this.log("info", `Processing ${toProcess.length} audio file(s) (processAll=${processAll})`);
 
     const progress = new Zotero.ProgressWindow({ window });
-    progress.changeHeadline("Zotero Voice Annotator");
+    progress.changeHeadline("Voice Annotator");
     progress.show();
 
     let processed = 0;
