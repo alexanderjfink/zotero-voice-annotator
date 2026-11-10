@@ -111,8 +111,10 @@ Open **Zotero Preferences → Voice Annotator** to change:
 
 ### Performance tips
 
-- Silent audio is skipped automatically (frames below a silence threshold are never sent to Whisper), so live mode no longer burns CPU between annotations — Zotero stays responsive.
+- **Two-tier transcription**: live mode uses a fast model for interim feedback and an accurate model (your Whisper Model) to finalize each utterance, so words are responsive while the final annotation uses the best transcript.
+- Silent audio is skipped automatically, so live mode doesn't burn CPU between annotations — Zotero stays responsive.
 - **Accuracy vs speed**: `small` is the sweet spot on CPU. `base` is roughly 2–3× faster but noticeably less accurate; `small.en` (English only) is the best accuracy/speed trade for English reading; `medium` is too slow for live on CPU.
+- **Setup check**: Preferences → Voice Annotator → **Check Setup** verifies the Python packages and microphone.
 - **Show Trigger Word Overlay**: show/hide the trigger + status overlay in the PDF reader during live annotation.
 - **Python Path**: path to the Python interpreter if Zotero doesn't use the right one.
 - **Log Level**: how much detail to write to the Zotero debug log.
@@ -125,6 +127,14 @@ cd zotero-voice-annotator
 ```
 
 The output is `zotero-voice-annotator-1.1.0.xpi` in the project root.
+
+## Testing
+
+```bash
+./test/run.sh
+```
+
+This generates a fixture PDF and checks the matcher (exact, fuzzy, page anchoring, the coverage rule) and the live resolution logic (trigger detection, utterance boundaries, commentary capture). Use `/usr/bin/python3` (the interpreter with `faster-whisper`/`pymupdf`).
 
 ## License
 

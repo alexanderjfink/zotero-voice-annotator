@@ -163,6 +163,7 @@ const VoiceAnnotator = {
       liveShortcut: "CmdOrCtrl+Shift+V",
       liveShowOverlay: true,
       liveFlushInterval: 2,
+      livePartialModel: "base",
       liveSilenceTimeout: 3,
       liveMicBackend: "helper",
       liveOverlayPos: "",
@@ -598,6 +599,7 @@ const VoiceAnnotator = {
     if (!el) return;
     const map = {
       idle: ["Idle", "#888"],
+      loading: ["Loading model…", "#3498db"],
       listening: ["Listening…", "#2ecc71"],
       processing: ["Processing…", "#e67e22"],
       error: ["Error", "#e74c3c"]
@@ -889,7 +891,48 @@ const VoiceAnnotator = {
   },
 
   getLiveMicBackend() {
-    return Zotero.Prefs.get("extensions.zotero-voice-annotator.liveMicBackend", true) || "helper";
+    const backend = Zotero.Prefs.get("extensions.zotero-voice-annotator.liveMicBackend", true) || "helper";
+    // The helper/.app and Terminal backends are macOS-only; elsewhere record
+    // directly by spawning the Python stream.
+    if (!Zotero.isMac && (backend === "helper" || backend === "terminal")) {
+      return "direct";
+    }
+    return backend;
+  },
+
+  // Runs the Python helper's "doctor" command and shows a setup report.
+  async checkSetup() {
+    try {
+      const pythonPath = this.getPythonPath();
+      const helperPath = this.getHelperScriptPath();
+      const tmpFile = Zotero.getTempDirectory();
+      tmpFile.append("zva_doctor.json");
+      tmpFile.createUnique(Components.interfaces.nsIFile.NORMAL_FILE_TYPE, 0o666);
+      await this.runCommand(pythonPath, [helperPath, "doctor", "--output", tmpFile.path]);
+      const output = await Zotero.File.getContentsAsync(tmpFile);
+      tmpFile.remove(false);
+      const report = JSON.parse(output);
+      const lines = ["Dependencies:"];
+      for (const [name, ok] of Object.entries(report.dependencies || {})) {
+        lines.push(`  ${ok ? "✓" : "✗"} ${name}`);
+      }
+      const mic = report.microphone || {};
+      lines.push("");
+      if (mic.available) {
+        lines.push(`Microphone: ✓ (${(mic.input_devices || []).length} input device(s))`);
+      } else {
+        lines.push("Microphone: ✗ " + (mic.error || "no input device found"));
+      }
+      lines.push("");
+      lines.push(report.ok ? "Looks good." : "Install missing Python packages: pip install faster-whisper pymupdf sounddevice");
+      const win = Zotero.getMainWindows()[0];
+      if (win) Zotero.alert(win, "Zotero Voice Annotator — Setup Check", lines.join("\n"));
+      this.log("info", "Setup check:", JSON.stringify(report));
+    } catch (e) {
+      this.log("error", "Setup check failed:", e);
+      const win = Zotero.getMainWindows()[0];
+      if (win) Zotero.alert(win, "Zotero Voice Annotator — Setup Check", "Setup check failed:\n\n" + (e.message || String(e)));
+    }
   },
 
   permissionHelpText(backend) {
@@ -1039,8 +1082,10 @@ const VoiceAnnotator = {
     const helperPath = this.getHelperScriptPath();
     const argv = [
       pythonPath, helperPath, "stream",
-      "--model", model,
+      "--model", (Zotero.Prefs.get("extensions.zotero-voice-annotator.livePartialModel", true) || "base"),
+      "--final-model", model,
       "--flush-interval", String(flushInterval),
+      "--pause", String(this.getLiveSilenceTimeout()),
       "--stop-file", this.live.stopFilePath,
       "--output-file", this.live.streamOutPath
     ];
@@ -1205,21 +1250,8 @@ const VoiceAnnotator = {
           if (trimmed) this.handleStreamLine(trimmed);
         }
       }
-
-      // If the user has finished speaking but a trigger is still pending with
-      // actual content, resolve it now. The stall threshold must exceed the
-      // stream's flush interval (words arrive in bursts every ~2s), otherwise
-      // normal chunked speech would be mistaken for silence and the trigger
-      // would be consumed before its quote words arrive.
-      const flushInterval = Number(Zotero.Prefs.get("extensions.zotero-voice-annotator.liveFlushInterval", true)) || 2;
-      const stallThresholdMs = Math.max(this.getLiveSilenceTimeout() * 1000, flushInterval * 1000 + 500);
-      const stalled = this.live.capturing
-        && this.live.pendingTriggers.some(t => !t.resolved && (this.live.words.length - t.endWordIndex) > 0)
-        && (Date.now() - this.live.lastWordTime) > stallThresholdMs;
-
-      // Don't await the annotation work here (it can take seconds spawning
-      // Python); the queue serializes it and the poll must stay responsive.
-      this.processStreamWords(stalled);
+      // Resolution is driven by "utterance" events (and stopCapture), not by
+      // polling/timing heuristics.
     } finally {
       this.live.polling = false;
     }
@@ -1232,7 +1264,10 @@ const VoiceAnnotator = {
     } catch (e) {
       return;
     }
-    if (obj.type === "ready") {
+    if (obj.type === "loading") {
+      this.log("info", `Live: loading model '${obj.model || ""}'…`);
+      this.updateLiveOverlayForReader(this.live.reader, "loading");
+    } else if (obj.type === "ready") {
       this.log("info", "Live capture ready");
       this.live.streamReady = true;
       if (this.live.readyTimer) {
@@ -1241,6 +1276,14 @@ const VoiceAnnotator = {
       }
       this.updateLiveOverlayForReader(this.live.reader, "listening");
     } else if (obj.type === "words") {
+      // Interim partials from the fast model: for feedback only. Annotation
+      // logic uses the accurate "utterance" events.
+      if (Array.isArray(obj.words) && obj.words.length > 0) {
+        this.log("debug", `Live: partial +${obj.words.length} words`);
+        this.updateLiveOverlayForReader(this.live.reader, "processing");
+      }
+    } else if (obj.type === "utterance") {
+      // An accurately transcribed, complete utterance -> use it for annotation.
       if (Array.isArray(obj.words) && obj.words.length > 0) {
         for (const w of obj.words) {
           this.live.words.push({
@@ -1251,8 +1294,10 @@ const VoiceAnnotator = {
           });
         }
         this.live.lastWordTime = Date.now();
-        this.log("info", `Live: +${obj.words.length} words (total ${this.live.words.length})`);
-        this.updateLiveOverlayForReader(this.live.reader, "processing");
+        this.log("info", `Live: utterance +${obj.words.length} words (total ${this.live.words.length})`);
+        // A complete utterance is the natural boundary: resolve pending
+        // triggers deterministically (no wall-clock timing heuristics).
+        this.processStreamWords(true);
       }
     } else if (obj.type === "done") {
       this.live.streamDone = true;
@@ -1290,55 +1335,31 @@ const VoiceAnnotator = {
         return;
       }
 
-      // Live mode resolves an utterance after a short pause, so annotations appear
-      // while you dictate. The segmentation boundary uses the more generous
-      // batch silence timeout so a brief pause between the quote and the
-      // commentary doesn't split them and drop the commentary.
-      const silenceTimeout = this.getSilenceTimeout();
-      const maxQuoteWords = 20;
-      const available = this.live.words.length;
+      // Utterance-based: every resolved utterance is a complete unit, so the
+      // boundary limit is the end of the words received so far. A trigger's
+      // segment is capped by the next trigger (so several real triggers in one
+      // utterance each get their own annotation), and a trigger whose content
+      // doesn't match is skipped (which naturally drops a trigger word that
+      // merely appears again inside the following quote).
+      const boundaryLimit = this.live.words.length;
+      const ordered = pending.slice().sort((a, b) => a.startWordIndex - b.startWordIndex);
 
-      const resolvable = [];
-      for (const occ of pending) {
-        let boundary = occ.endWordIndex + maxQuoteWords;
-        const nextTrigger = pending.find(t => t.startWordIndex > occ.startWordIndex);
+      for (const occ of ordered) {
+        const nextTrigger = ordered.find(t => t.startWordIndex > occ.startWordIndex);
+        let boundary = boundaryLimit;
         if (nextTrigger) boundary = Math.min(boundary, nextTrigger.startWordIndex);
-
-        let silenceBoundary = null;
-        if (silenceTimeout && silenceTimeout > 0) {
-          for (let j = occ.endWordIndex; j < this.live.words.length - 1; j++) {
-            const gap = this.live.words[j + 1].start - this.live.words[j].end;
-            if (gap >= silenceTimeout) {
-              silenceBoundary = j + 1;
-              break;
-            }
-          }
-        }
-        if (silenceBoundary !== null) boundary = Math.min(boundary, silenceBoundary);
-
-        const canResolve = force || silenceBoundary !== null || !!nextTrigger || available >= boundary;
-        if (canResolve) {
-          resolvable.push({ occ, boundary: Math.min(boundary, available) });
-        }
-      }
-
-      for (const { occ, boundary } of resolvable) {
-        // Only consume the trigger once there is actual spoken content after
-        // it to evaluate. Otherwise the trigger stays pending so the quote
-        // words can be annotated when they arrive in a later stream chunk.
-        const contentLen = Math.min(boundary, this.live.words.length) - occ.endWordIndex;
-        if (contentLen <= 0) continue;
+        if (boundary - occ.endWordIndex <= 0) continue; // no content yet
         occ.resolved = true;
         this.updateLiveOverlayForReader(this.live.reader, "processing");
         await this.resolveLiveTrigger(occ, boundary);
       }
 
-      if (resolvable.length === 0 && pending.length > 0) {
-        // Throttle this diagnostic to at most once every 2s
+      const stillPending = this.live.pendingTriggers.filter(t => !t.resolved);
+      if (stillPending.length > 0) {
         const now = Date.now();
         if (!this.live.lastWaitLog || now - this.live.lastWaitLog > 2000) {
           this.live.lastWaitLog = now;
-          this.log("info", `Live: ${pending.length} trigger(s) pending; waiting for boundary (${available} words)`);
+          this.log("info", `Live: ${stillPending.length} trigger(s) pending; waiting for content (${boundaryLimit} words)`);
         }
       }
 

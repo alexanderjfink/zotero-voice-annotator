@@ -243,7 +243,16 @@
   window.ZVAPrefs = {
     addTriggerRow,
     resetDefaults,
-    saveAllPrefs
+    saveAllPrefs,
+    checkSetup: () => {
+      try {
+        if (Zotero && Zotero.VoiceAnnotator && typeof Zotero.VoiceAnnotator.checkSetup === "function") {
+          Zotero.VoiceAnnotator.checkSetup();
+        }
+      } catch (e) {
+        dump("[ZoteroVoiceAnnotatorPrefs] checkSetup failed: " + e + "\n");
+      }
+    }
   };
 
   document.addEventListener("load", onPaneLoad, true);

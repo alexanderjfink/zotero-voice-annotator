@@ -319,6 +319,11 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
         if not norm_list:
             continue
         norm_set = set(norm_list)
+        # Anchor: the sentence must contain the first spoken word. Without this,
+        # a sentence that merely shares common words ("of policy goals") can be
+        # matched on the wrong page.
+        if spoken and spoken[0] not in norm_set:
+            continue
         # Count distinct spoken words present in this sentence
         present = sum(1 for wn in spoken if wn in norm_set)
         if present < min_overlap:
@@ -354,6 +359,28 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
         "rects": merged_rects,
         "matched_words": present,
     }
+
+
+def doctor(args):
+    """Report whether dependencies and a microphone are available."""
+    report = {"dependencies": {}, "microphone": {}, "ok": True}
+    for mod in ["numpy", "faster_whisper", "fitz", "sounddevice"]:
+        try:
+            __import__(mod)
+            report["dependencies"][mod] = True
+        except Exception:
+            report["dependencies"][mod] = False
+            report["ok"] = False
+    try:
+        import sounddevice as sd
+        devices = []
+        for d in sd.query_devices():
+            if d.get("max_input_channels", 0) > 0:
+                devices.append(d.get("name", "?"))
+        report["microphone"] = {"available": len(devices) > 0, "input_devices": devices}
+    except Exception as e:
+        report["microphone"] = {"available": False, "error": str(e)}
+    write_output(args.output, report)
 
 
 def locate(args):
@@ -454,15 +481,20 @@ def _stream_write(path, obj):
 
 
 def stream(args):
-    """Live microphone transcription that appends JSON lines to a file or stdout.
+    """Live microphone transcription (two-tier), appending JSON lines to a file.
 
-    Protocol (one JSON object per line):
+    Protocol:
+      {"type": "loading", "model": "<size>"}   emitted before loading each model
       {"type": "ready"}
-      {"type": "words", "offset": <abs seconds>, "words": [{word, normalized, start, end}, ...]}
+      {"type": "words", "words": [...]}         interim partials (fast model, for feedback)
+      {"type": "utterance", "start": <sec>, "words": [...]}  accurate utterance words
       {"type": "done"}
       {"type": "error", "error": "..."}
 
-    The process exits cleanly (after a final flush) when --stop-file exists.
+    A fast model produces interim partials for responsiveness; when the speaker
+    pauses, the utterance is re-transcribed accurately (larger model, beam 5)
+    and emitted as a complete unit. The process exits (after a final utterance)
+    when --stop-file exists.
     """
     try:
         import numpy as np
@@ -476,17 +508,24 @@ def stream(args):
         _stream_write(args.output_file, obj)
 
     try:
-        model_size = args.model or "base"
-        try:
-            import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            compute_type = "float16" if device == "cuda" else "int8"
-        except ImportError:
-            device = "cpu"
-            compute_type = "int8"
-        # Cap CPU threads so live transcription doesn't starve Zotero's UI.
-        # beam_size=5 matches the batch transcription accuracy.
-        model = WhisperModel(model_size, device=device, compute_type=compute_type, cpu_threads=4)
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
+    except ImportError:
+        device = "cpu"
+        compute_type = "int8"
+
+    partial_size = args.model or "base"
+    final_size = (getattr(args, "final_model", None) or "").strip() or partial_size
+
+    try:
+        emit({"type": "loading", "model": partial_size})
+        partial_model = WhisperModel(partial_size, device=device, compute_type=compute_type, cpu_threads=4)
+        if final_size != partial_size:
+            emit({"type": "loading", "model": final_size})
+            final_model = WhisperModel(final_size, device=device, compute_type=compute_type, cpu_threads=4)
+        else:
+            final_model = partial_model
     except Exception as e:
         emit({"type": "error", "error": f"Failed to load Whisper model: {e}"})
         return
@@ -494,12 +533,10 @@ def stream(args):
     sample_rate = 16000
     flush_interval = max(0.5, float(args.flush_interval or 2))
     min_chunk = max(0.25, float(args.min_chunk or 0.5))
-    window_seconds = 15.0   # rolling transcription window (context for accuracy)
-    # Frames quieter than this RMS are treated as silence (no transcription).
+    window_seconds = 20.0
+    pause_seconds = max(0.4, float(getattr(args, "pause", None) or 3.0))
     silence_rms = 0.004
 
-    # If a stale stop file exists from a previous run, clear it so we don't
-    # exit immediately.
     if args.stop_file and os.path.exists(args.stop_file):
         try:
             os.remove(args.stop_file)
@@ -509,9 +546,10 @@ def stream(args):
     buffer = np.zeros(0, dtype=np.float32)  # rolling raw mic audio
     buffer_start = 0                          # absolute sample index of buffer[0]
     abs_total = 0                             # samples recorded (monotonic)
-    abs_flushed = 0                           # samples already emitted (monotonic)
-    last_word = None                          # (normalized, end) of last emitted word
-    speech_since_flush = True                 # any non-silent frame since last flush
+    abs_partial = 0                           # samples emitted as interim partials
+    utterance_end = 0                         # absolute sample where last utterance ended
+    last_speech = time.monotonic()            # wall clock of last non-silent frame
+    speech_since_utterance = False
 
     def trim_buffer():
         nonlocal buffer, buffer_start
@@ -520,41 +558,16 @@ def stream(args):
             buffer = buffer[keep_from - buffer_start:]
             buffer_start = keep_from
 
-    def do_flush(force=False):
-        nonlocal abs_total, abs_flushed, last_word, speech_since_flush
-        if abs_total - abs_flushed < min_chunk * sample_rate and not force:
-            return
-        # Fast path: if there has been no speech since the last flush, skip the
-        # expensive transcription entirely (Whisper's encoder is a fixed ~1.5s
-        # cost even for silence). This frees the CPU whenever you are not
-        # talking, keeping Zotero responsive. A forced flush (on stop) always
-        # runs so trailing words are never lost.
-        if not force and not speech_since_flush:
-            abs_flushed = abs_total
-            trim_buffer()
-            return
-        speech_since_flush = False
-        # Transcribe the whole rolling window so the model has plenty of
-        # context (short 2s chunks lose too many words); emit only words
-        # newer than the last flush point.
-        t_start = max(buffer_start, abs_total - int(window_seconds * sample_rate))
-        audio = buffer[t_start - buffer_start:]
-        if audio.size == 0:
-            return
-        offset = t_start / sample_rate
+    def transcribe_words(model, audio, offset, beam):
         try:
             segments, _info = model.transcribe(
-                audio,
-                beam_size=5,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                vad_filter=True,
+                audio, beam_size=beam, word_timestamps=True,
+                condition_on_previous_text=False, vad_filter=True,
             )
         except Exception as e:
             emit({"type": "error", "error": f"Transcription error: {e}"})
-            return
-        words = []
-        emit_from = abs_flushed / sample_rate
+            return []
+        out = []
         for segment in segments:
             sw = getattr(segment, "words", None)
             if not sw:
@@ -568,35 +581,60 @@ def stream(args):
                 norm = normalize_word(word_text)
                 if not norm:
                     continue
-                wstart = float(start) + offset
-                wend = float(end) + offset
-                if wstart < emit_from:
-                    continue  # already emitted in a previous flush
-                # Skip near-duplicate re-recognitions of the previous word
-                if last_word and last_word[0] == norm and wstart - last_word[1] < 0.3:
-                    continue
-                last_word = (norm, wend)
-                words.append({
+                out.append({
                     "word": word_text,
                     "normalized": norm,
-                    "start": round(wstart, 3),
-                    "end": round(wend, 3),
+                    "start": round(float(start) + offset, 3),
+                    "end": round(float(end) + offset, 3),
                 })
+        return out
+
+    def do_partial():
+        nonlocal abs_partial
+        if abs_total - abs_partial < min_chunk * sample_rate:
+            return
+        t_start = max(buffer_start, abs_total - int(window_seconds * sample_rate))
+        audio = buffer[t_start - buffer_start:]
+        if audio.size == 0:
+            return
+        offset = t_start / sample_rate
+        words = transcribe_words(partial_model, audio, offset, beam=1)
+        emit_from = abs_partial / sample_rate
+        new_words = [w for w in words if w["start"] >= emit_from]
+        if new_words:
+            emit({"type": "words", "words": new_words})
+        abs_partial = abs_total
+
+    def do_utterance(force=False):
+        nonlocal utterance_end, speech_since_utterance
+        if not force and not speech_since_utterance:
+            return
+        if abs_total - utterance_end < int(min_chunk * sample_rate) and not force:
+            return
+        t_start = max(buffer_start, utterance_end)
+        audio = buffer[t_start - buffer_start:]
+        if audio.size == 0:
+            utterance_end = abs_total
+            speech_since_utterance = False
+            return
+        offset = t_start / sample_rate
+        words = transcribe_words(final_model, audio, offset, beam=5)
         if words:
-            emit({"type": "words", "offset": round(offset, 3), "words": words})
-        abs_flushed = abs_total
+            emit({"type": "utterance", "start": round(offset, 3), "words": words})
+        utterance_end = abs_total
+        speech_since_utterance = False
         trim_buffer()
 
     def callback(indata, frames, time_info, status):
-        nonlocal buffer, abs_total, speech_since_flush
+        nonlocal buffer, abs_total, last_speech, speech_since_utterance
         buffer = np.concatenate([buffer, indata.reshape(-1)])
         abs_total += len(indata)
-        # Cheap energy check to detect speech presence without transcribing.
         try:
             if float(np.sqrt(np.mean(np.square(indata)))) > silence_rms:
-                speech_since_flush = True
+                last_speech = time.monotonic()
+                speech_since_utterance = True
         except Exception:
-            speech_since_flush = True
+            pass
 
     emit({"type": "ready"})
 
@@ -605,9 +643,17 @@ def stream(args):
             last_flush = time.monotonic()
             while True:
                 now = time.monotonic()
+                speaking = (now - last_speech) <= pause_seconds
                 if now - last_flush >= flush_interval:
                     last_flush = now
-                    do_flush()
+                    if speaking:
+                        do_partial()
+                    else:
+                        abs_partial = abs_total
+                        trim_buffer()
+                # Utterance ended after a pause
+                if not speaking and speech_since_utterance and (abs_total - utterance_end) >= int(min_chunk * sample_rate):
+                    do_utterance()
                 if args.stop_file and os.path.exists(args.stop_file):
                     break
                 time.sleep(0.1)
@@ -615,8 +661,11 @@ def stream(args):
         emit({"type": "error", "error": f"Microphone error: {e}"})
         return
 
-    # Final flush of any remaining audio, then signal completion.
-    do_flush(force=True)
+    # Final utterance flush, then signal completion.
+    try:
+        do_utterance(force=True)
+    except Exception:
+        pass
     emit({"type": "done"})
 
 
@@ -647,11 +696,17 @@ def main():
 
     # Stream subcommand (live microphone transcription)
     stream_parser = subparsers.add_parser("stream", help="Live microphone transcription (JSONL output)")
-    stream_parser.add_argument("--model", default="base", help="Whisper model size")
+    stream_parser.add_argument("--model", default="base", help="Fast model for interim partials")
+    stream_parser.add_argument("--final-model", default=None, help="Accurate model for finalized utterances")
     stream_parser.add_argument("--flush-interval", type=float, default=2.0, help="Seconds between transcription flushes")
     stream_parser.add_argument("--min-chunk", type=float, default=0.5, help="Minimum seconds of new audio before flushing")
+    stream_parser.add_argument("--pause", type=float, default=3.0, help="Silence seconds that end an utterance")
     stream_parser.add_argument("--stop-file", default=None, help="Stop (after final flush) when this file exists")
     stream_parser.add_argument("--output-file", default=None, help="JSONL file to append output to (default: stdout)")
+
+    # Doctor subcommand (setup check)
+    doctor_parser = subparsers.add_parser("doctor", help="Check dependencies and microphone")
+    doctor_parser.add_argument("--output", help="Output JSON file path")
 
     args = parser.parse_args()
 
@@ -663,6 +718,8 @@ def main():
         locate(args)
     elif args.command == "stream":
         stream(args)
+    elif args.command == "doctor":
+        doctor(args)
     else:
         parser.print_help()
         sys.exit(1)
