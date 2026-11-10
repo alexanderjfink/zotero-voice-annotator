@@ -101,13 +101,18 @@ Zotero Voice Annotator will:
 Open **Zotero Preferences → Voice Annotator** to change:
 
 - **Trigger Words &amp; Colors**: add, remove, or edit trigger phrases and assign each a highlight color. Defaults are `Highlight` (yellow), `Main Theory` (blue), `Key Point` (red), and `Definition` (green). These apply to both audio and live modes.
-- **Whisper Model**: transcription model size (`tiny`, `base`, `small`, `medium`, `large`); larger is more accurate but slower. Used by both modes.
+- **Whisper Model**: transcription model size (`tiny`, `base`, `small`, `medium`, `large`); larger is more accurate but slower. Used by both modes. For English-only reading, the `.en` variants (e.g. `small.en`) are noticeably more accurate at the same speed.
 - **Silence Timeout**: maximum silence gap (in seconds) before a spoken annotation commentary is cut off. Used by both modes.
 - **Recording Mode**: how live annotation captures your voice (`Toggle`, `Push-to-talk`, `Voice-activated`).
 - **Microphone Backend**: `Helper app` (recommended on macOS — a tiny invisible helper records the mic and asks for its own permission), `Terminal` (routes through Terminal.app), or `Direct` (only if Zotero itself has mic access).
 - **Keyboard Shortcut**: the key combination that starts/stops live annotation (click the field, then press the keys you want).
 - **Live Transcription Interval**: how often (in seconds) live audio is transcribed in the reader.
 - **Live Utterance Pause**: how long you must pause (in seconds) before live mode finalizes the current annotation. Default 3s; lower it for snappier annotations, raise it if commentary after a quote is being cut off.
+
+### Performance tips
+
+- Silent audio is skipped automatically (frames below a silence threshold are never sent to Whisper), so live mode no longer burns CPU between annotations — Zotero stays responsive.
+- **Accuracy vs speed**: `small` is the sweet spot on CPU. `base` is roughly 2–3× faster but noticeably less accurate; `small.en` (English only) is the best accuracy/speed trade for English reading; `medium` is too slow for live on CPU.
 - **Show Trigger Word Overlay**: show/hide the trigger + status overlay in the PDF reader during live annotation.
 - **Python Path**: path to the Python interpreter if Zotero doesn't use the right one.
 - **Log Level**: how much detail to write to the Zotero debug log.

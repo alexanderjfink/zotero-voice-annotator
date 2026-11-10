@@ -495,6 +495,8 @@ def stream(args):
     flush_interval = max(0.5, float(args.flush_interval or 2))
     min_chunk = max(0.25, float(args.min_chunk or 0.5))
     window_seconds = 15.0   # rolling transcription window (context for accuracy)
+    # Frames quieter than this RMS are treated as silence (no transcription).
+    silence_rms = 0.004
 
     # If a stale stop file exists from a previous run, clear it so we don't
     # exit immediately.
@@ -509,11 +511,29 @@ def stream(args):
     abs_total = 0                             # samples recorded (monotonic)
     abs_flushed = 0                           # samples already emitted (monotonic)
     last_word = None                          # (normalized, end) of last emitted word
+    speech_since_flush = True                 # any non-silent frame since last flush
+
+    def trim_buffer():
+        nonlocal buffer, buffer_start
+        keep_from = max(buffer_start, abs_total - int(window_seconds * sample_rate))
+        if keep_from > buffer_start:
+            buffer = buffer[keep_from - buffer_start:]
+            buffer_start = keep_from
 
     def do_flush(force=False):
-        nonlocal buffer, buffer_start, abs_total, abs_flushed, last_word
+        nonlocal abs_total, abs_flushed, last_word, speech_since_flush
         if abs_total - abs_flushed < min_chunk * sample_rate and not force:
             return
+        # Fast path: if there has been no speech since the last flush, skip the
+        # expensive transcription entirely (Whisper's encoder is a fixed ~1.5s
+        # cost even for silence). This frees the CPU whenever you are not
+        # talking, keeping Zotero responsive. A forced flush (on stop) always
+        # runs so trailing words are never lost.
+        if not force and not speech_since_flush:
+            abs_flushed = abs_total
+            trim_buffer()
+            return
+        speech_since_flush = False
         # Transcribe the whole rolling window so the model has plenty of
         # context (short 2s chunks lose too many words); emit only words
         # newer than the last flush point.
@@ -565,16 +585,18 @@ def stream(args):
         if words:
             emit({"type": "words", "offset": round(offset, 3), "words": words})
         abs_flushed = abs_total
-        # Trim the buffer to the window to bound memory usage
-        keep_from = max(buffer_start, abs_total - int(window_seconds * sample_rate))
-        if keep_from > buffer_start:
-            buffer = buffer[keep_from - buffer_start:]
-            buffer_start = keep_from
+        trim_buffer()
 
     def callback(indata, frames, time_info, status):
-        nonlocal buffer, abs_total
+        nonlocal buffer, abs_total, speech_since_flush
         buffer = np.concatenate([buffer, indata.reshape(-1)])
         abs_total += len(indata)
+        # Cheap energy check to detect speech presence without transcribing.
+        try:
+            if float(np.sqrt(np.mean(np.square(indata)))) > silence_rms:
+                speech_since_flush = True
+        except Exception:
+            speech_since_flush = True
 
     emit({"type": "ready"})
 
