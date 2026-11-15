@@ -9,10 +9,10 @@ const VoiceAnnotator = {
   menuItems: [],
   // Bump on every build: written to the profile's zva-live.log at startup so
   // it is possible to tell which build is actually running.
-  buildStamp: "2026-11-15T09:52Z",
+  buildStamp: "2026-11-15T10:00Z",
   dbgLines: [],
   dbgPath: null,
-  dbgFlushTimer: null,
+  lastAlertAt: 0,
 
   // Live voice annotation state
   live: {
@@ -153,43 +153,47 @@ const VoiceAnnotator = {
   // Always-on diagnostic log for the live pipeline. Written to a file in
   // Zotero's temp directory (zva_live.log) because the debug console is not
   // available while the user is talking to the PDF reader.
+  // Synchronous UTF-8 file write with the plain XPCOM stream API. Zotero's
+  // putContentsAsync (OS.File) and child processes both failed silently on the
+  // plugin path here, but this API is what Zotero itself uses for chrome code.
+  writeTextFile(path, text) {
+    const file = Components.classes["@mozilla.org/file/local;1"]
+      .createInstance(Components.interfaces.nsIFile);
+    file.initWithPath(path);
+    const out = Components.classes["@mozilla.org/network/file-output-stream;1"]
+      .createInstance(Components.interfaces.nsIFileOutputStream);
+    // PR_WRONLY | PR_CREATE_FILE | PR_TRUNCATE
+    out.init(file, 0x02 | 0x08 | 0x20, 0o644, 0);
+    const conv = Components.classes["@mozilla.org/intl/converter-output-stream;1"]
+      .createInstance(Components.interfaces.nsIConverterOutputStream);
+    conv.init(out, "UTF-8", 0, 0);
+    conv.writeString(text);
+    conv.close();
+  },
+
   dbg(...args) {
     const msg = args.map(a => this.formatLogArg(a)).join(" ");
     this.log("info", msg);
     try {
       this.dbgLines.push(`${new Date().toISOString()} ${msg}`);
       if (this.dbgLines.length > 500) this.dbgLines.splice(0, 100);
-      this.scheduleDbgFlush();
+      this.flushDbg();
     } catch (e) {
       Zotero.debug("[ZoteroVoiceAnnotator] dbg threw: " + e);
     }
   },
 
-  scheduleDbgFlush() {
-    if (this.dbgFlushTimer) return;
-    this.dbgFlushTimer = setTimeout(() => {
-      this.dbgFlushTimer = null;
-      this.flushDbg().catch(() => {});
-    }, 500);
-  },
-
-  // Write the log with a tiny Python process. Zotero's file-writing APIs on the
-  // plugin path were failing silently here, while running Python already works
-  // (transcription, matching), so this needs no new API.
-  async flushDbg() {
+  flushDbg() {
     try {
-      const dir = Zotero.File.pathToFile(Zotero.Profile.dir);
-      dir.append("zva-helper");
-      if (!dir.exists()) dir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
-      const file = dir.clone();
-      file.append("zva-live.log");
-      this.dbgPath = file.path;
-      await this.runCommandAsync("/usr/bin/python3", [
-        "-c",
-        "import sys;open(sys.argv[1],'w',encoding='utf-8').write(sys.argv[2])",
-        file.path,
-        this.dbgLines.join("\n") + "\n"
-      ]);
+      if (!this.dbgPath) {
+        const dir = Zotero.File.pathToFile(Zotero.Profile.dir);
+        dir.append("zva-helper");
+        if (!dir.exists()) dir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+        const file = dir.clone();
+        file.append("zva-live.log");
+        this.dbgPath = file.path;
+      }
+      this.writeTextFile(this.dbgPath, this.dbgLines.join("\n") + "\n");
     } catch (e) {
       Zotero.debug("[ZoteroVoiceAnnotator] live log write failed: " + e);
     }
@@ -219,34 +223,30 @@ const VoiceAnnotator = {
     }
   },
 
+  // Report a live-mode failure. Zotero's ProgressWindow popup does not appear
+  // at all in this setup (it opens a window that never paints), so errors use
+  // Zotero's own alert dialog (Services.prompt.alert), which cannot be hidden,
+  // on the window the user is actually looking at.
   notifyLive(title, body, tone) {
     this.dbg(`NOTIFY[${tone || "info"}] ${title}${body ? " :: " + body : ""}`);
     const text = String(body || "");
-    const clipped = text.length > 200 ? text.slice(0, 197) + "…" : text;
     const win = this.focusedWindow();
+    // Do not stack dialogs when several failures happen in a row.
+    const now = Date.now();
+    if (this.lastAlertAt && now - this.lastAlertAt < 4000) {
+      this.dbg("NOTIFY suppressed (a dialog was shown moments ago)");
+      return false;
+    }
     try {
-      // A regular Zotero notification popup, attached to the window in use so
-      // it is not hidden behind the preferences dialog or the reader window.
-      // Errors use the standard red cross line, like Zotero's own save errors.
-      const pw = new Zotero.ProgressWindow({ window: win || undefined, closeOnClick: true });
-      pw.changeHeadline(title || "Voice Annotator");
-      const opened = pw.show();
-      this.lastNotifyOpened = opened;
-      if (tone === "error") {
-        const line = new pw.ItemProgress(null, clipped || "Failed");
-        line.setError();
-      } else if (clipped) {
-        pw.addDescription(clipped);
-      }
-      pw.startCloseTimer(tone === "error" ? 15000 : 6000);
-      this.dbg(`NOTIFY ProgressWindow shown (opened=${opened}, window=${win && (win.document.documentElement.getAttribute("windowtype") || "?")})`);
+      Zotero.alert(win || null, title || "Voice Annotator", text || "");
+      this.lastAlertAt = Date.now();
+      this.lastNotifyOpened = true;
+      this.dbg("NOTIFY alert shown");
+      return true;
     } catch (e) {
-      this.dbg(`NOTIFY ProgressWindow failed: ${e && e.message ? e.message : e}`);
+      this.dbg(`NOTIFY alert failed: ${e && e.message ? e.message : e}`);
       this.log("error", "notifyLive:", e);
-      // Last resort so a failure is never silent.
-      try {
-        if (win) Zotero.alert(win, title || "Voice Annotator", text || "");
-      } catch (e2) {}
+      return false;
     }
   },
 
@@ -1186,7 +1186,7 @@ const VoiceAnnotator = {
     // Keep earlier lines (e.g. the INIT build line) at the top.
     this.dbgLines.push(`=== live session ${new Date().toISOString()} ===`);
     this.dbg(`START pdf="${this.live.pdfPath}" model=${model} flush=${flushInterval}`);
-    this.flushDbg().catch(() => {});
+    this.flushDbg();
 
     try {
       if (backend === "helper") {
@@ -1404,8 +1404,7 @@ const VoiceAnnotator = {
       return "Notification failed: " + (e && e.message ? e.message : e);
     }
     const log = this.dbgPath || "zva-helper/zva-live.log in the Zotero profile";
-    return `Popup requested in window "${winType}" (opened=${opened}) at ${new Date().toLocaleTimeString()}. `
-      + `If you see no popup, this Zotero cannot show plugin notification popups. Log: ${log}`;
+    return `Alert shown in window "${winType}" (${opened}) at ${new Date().toLocaleTimeString()}. Log: ${log}`;
   },
 
   async copyDiagnostics() {
