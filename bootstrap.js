@@ -3,6 +3,20 @@
 var chromeHandle = null;
 
 async function startup({ id, version, resourceURI, rootURI }) {
+  try {
+    await startupInner({ id, version, resourceURI, rootURI });
+  } catch (e) {
+    // A failure here leaves chrome registered (so the preferences pane appears)
+    // but Zotero.VoiceAnnotator undefined, which is otherwise invisible.
+    try {
+      Zotero.debug("[ZoteroVoiceAnnotator] STARTUP FAILED: " + (e && e.stack ? e.stack : e));
+      Services.prompt.alert(null, "Voice Annotator failed to start",
+        "Version " + version + " could not start:\n\n" + (e && (e.message || e)) + "\n\n" + (e && e.stack ? e.stack : ""));
+    } catch (e2) {}
+  }
+}
+
+async function startupInner({ id, version, resourceURI, rootURI }) {
   await Zotero.initializationPromise;
 
   // Register chrome:// URLs for bundled resources
@@ -29,6 +43,13 @@ async function startup({ id, version, resourceURI, rootURI }) {
   // Initialize plugin
   if (typeof Zotero.VoiceAnnotator !== "undefined") {
     await Zotero.VoiceAnnotator.init({ id, version, rootURI });
+    Zotero.debug("[ZoteroVoiceAnnotator] started version " + version + " from " + rootURI
+      + " build " + Zotero.VoiceAnnotator.buildStamp);
+  } else {
+    try {
+      Services.prompt.alert(null, "Voice Annotator",
+        "The plugin module did not load (Zotero.VoiceAnnotator is undefined).\n\nrootURI: " + rootURI);
+    } catch (e) {}
   }
 
   // Register window hooks for existing windows
