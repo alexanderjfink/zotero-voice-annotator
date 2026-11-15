@@ -40,6 +40,33 @@ async function startupInner({ id, version, resourceURI, rootURI }) {
     window: undefined
   });
 
+  // Diagnostic: which module object did we actually get, and what does the
+  // file at that URI contain?
+  try {
+    const VA = Zotero.VoiceAnnotator;
+    Zotero.debug("[ZoteroVoiceAnnotator] module check: hasInit=" + !!(VA && VA.init)
+      + " hasDbg=" + !!(VA && VA.dbg)
+      + " build=" + (VA && VA.buildStamp)
+      + " initLen=" + (VA && VA.init ? VA.init.toString().length : -1)
+      + " initHasLoadedBuild=" + (VA && VA.init ? VA.init.toString().includes("loadedBuild") : "n/a")
+      + " keys=" + (VA ? Object.keys(VA).length : -1));
+  } catch (e) {
+    Zotero.debug("[ZoteroVoiceAnnotator] module check failed: " + e);
+  }
+  try {
+    let text = "";
+    if (Zotero.File.getContentsFromURLAsync) {
+      text = await Zotero.File.getContentsFromURLAsync(scriptURI);
+    } else {
+      text = await Zotero.File.getContentsAsync(scriptURI);
+    }
+    Zotero.debug("[ZoteroVoiceAnnotator] module text at " + scriptURI + ": chars=" + text.length
+      + " hasBuildStamp=" + text.includes("buildStamp")
+      + " hasLoadedBuild=" + text.includes("loadedBuild"));
+  } catch (e) {
+    Zotero.debug("[ZoteroVoiceAnnotator] module text read failed: " + e);
+  }
+
   // Initialize plugin
   if (typeof Zotero.VoiceAnnotator !== "undefined") {
     await Zotero.VoiceAnnotator.init({ id, version, rootURI });
