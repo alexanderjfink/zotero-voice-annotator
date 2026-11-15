@@ -709,6 +709,19 @@ def stream(args):
                 })
         return out
 
+    def advance_idle_utterance_end():
+        """Keep the next utterance's audio start near the present while nothing
+        is pending.
+
+        Without this, `utterance_end` stays at the last utterance's end, so the
+        next utterance (possibly minutes later) transcribes ALL the audio in
+        between — slow, and its transcript repeats old speech, which wrecks the
+        quote matching.
+        """
+        nonlocal utterance_end
+        if not speech_since_utterance:
+            utterance_end = max(utterance_end, abs_total - int(0.5 * sample_rate))
+
     def do_partial():
         nonlocal abs_partial, last_speech, speech_since_utterance, energy_since_flush
         if abs_total - abs_partial < min_chunk * sample_rate:
@@ -716,6 +729,7 @@ def stream(args):
         if not energy_since_flush:
             # Pure silence since the last flush: skip the transcription work.
             abs_partial = abs_total
+            advance_idle_utterance_end()
             trim_buffer()
             return
         energy_since_flush = False
@@ -732,7 +746,10 @@ def stream(args):
             last_speech = time.monotonic()
             speech_since_utterance = True
             emit({"type": "words", "words": new_words})
+        else:
+            advance_idle_utterance_end()
         abs_partial = abs_total
+        trim_buffer()
 
     def do_utterance(force=False):
         nonlocal utterance_end, speech_since_utterance
@@ -740,7 +757,9 @@ def stream(args):
             return
         if abs_total - utterance_end < int(min_chunk * sample_rate) and not force:
             return
-        t_start = max(buffer_start, utterance_end)
+        # Never transcribe more than the rolling window, even if utterance_end
+        # is stale: a minutes-long slice is slow and repeats old speech.
+        t_start = max(buffer_start, utterance_end, abs_total - int(window_seconds * sample_rate))
         audio = buffer[t_start - buffer_start:]
         if audio.size == 0:
             utterance_end = abs_total
