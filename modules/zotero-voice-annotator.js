@@ -1349,6 +1349,18 @@ const VoiceAnnotator = {
     }
   },
 
+  // Preference-pane button: proves this Zotero shows the standard error
+  // notification, and reports into the live log whether it did.
+  testNotification() {
+    this.notifyLive(
+      "Voice Annotator: test notification",
+      "This is what a missed quote looks like. If you can see this, notifications work.",
+      "error"
+    );
+    const path = this.dbgPath || "the plugin log (zva-live.log in the Zotero profile folder)";
+    Zotero.debug("[ZoteroVoiceAnnotator] test notification; log: " + path);
+  },
+
   async copyDiagnostics() {
     try {
       const pythonPath = this.getPythonPath();

@@ -391,6 +391,7 @@
     checkSetup: () => callModule("checkSetup"),
     testTranscription: () => callModule("testTranscription"),
     copyDiagnostics: () => callModule("copyDiagnostics"),
+    testNotification: () => callModule("testNotification"),
     clearModels: () => callModule("clearModels"),
     resetOverlayPosition: () => {
       SP("liveOverlayPos", "");
