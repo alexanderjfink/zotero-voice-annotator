@@ -757,19 +757,23 @@ const VoiceAnnotator = {
   },
 
   updateLiveOverlayStatus(doc, status) {
-    const overlay = doc && doc.getElementById("zva-overlay");
-    const el = overlay && overlay.querySelector("#zva-overlay-status");
-    if (!el) return;
-    const map = {
-      idle: ["Idle", "#888"],
-      loading: ["Loading model…", "#3498db"],
-      listening: ["Listening…", "#2ecc71"],
-      processing: ["Processing…", "#e67e22"],
-      error: ["Error", "#e74c3c"]
-    };
-    const [text, color] = map[status] || map.idle;
-    el.textContent = text;
-    el.style.color = color;
+    try {
+      const overlay = doc && doc.getElementById("zva-overlay");
+      const el = overlay && overlay.querySelector("#zva-overlay-status");
+      if (!el) return;
+      const map = {
+        idle: ["Idle", "#888"],
+        loading: ["Loading model…", "#3498db"],
+        listening: ["Listening…", "#2ecc71"],
+        processing: ["Processing…", "#e67e22"],
+        error: ["Error", "#e74c3c"]
+      };
+      const [text, color] = map[status] || map.idle;
+      el.textContent = text;
+      el.style.color = color;
+    } catch (e) {
+      // Dead object: ignore.
+    }
   },
 
   updateLiveOverlayForReader(reader, status) {
@@ -779,7 +783,12 @@ const VoiceAnnotator = {
 
   getReaderDoc(reader) {
     if (!reader) return null;
-    return (reader._iframeWindow && reader._iframeWindow.document) || null;
+    try {
+      const win = reader._iframeWindow;
+      return (win && win.document) || null;
+    } catch (e) {
+      return null; // dead object (reader closed)
+    }
   },
 
   // Current PDF page the user is viewing (0-based), so matches anchor to the
@@ -1810,16 +1819,24 @@ const VoiceAnnotator = {
   },
 
   setToolbarState(active) {
+    const alive = [];
     for (const tb of this.live.toolbarButtons) {
-      if (active) {
-        const isThisReader = this.live.reader && tb.reader.itemID === this.live.reader.itemID;
-        if (!isThisReader) continue;
+      try {
+        // Touching a dead DOM object (reader closed/re-rendered) throws.
+        const button = tb.button;
+        if (!button || !button.ownerDocument || !button.ownerDocument.defaultView) continue;
+        const isThisReader = this.live.reader && tb.reader && tb.reader.itemID === this.live.reader.itemID;
+        if (active && !isThisReader) { alive.push(tb); continue; }
+        button.title = active
+          ? "Voice Annotator: Stop Live Annotation"
+          : "Voice Annotator: Live Voice Annotation";
+        button.style.background = active ? "#2ecc71" : "";
+        alive.push(tb);
+      } catch (e) {
+        // Dead object: drop this entry.
       }
-      tb.button.title = active
-        ? "Voice Annotator: Stop Live Annotation"
-        : "Voice Annotator: Live Voice Annotation";
-      tb.button.style.background = active ? "#2ecc71" : "";
     }
+    this.live.toolbarButtons = alive;
   },
 
   async runCommandAsync(cmdPath, args) {
