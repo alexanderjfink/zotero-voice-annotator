@@ -46,6 +46,14 @@ check("strict page 1: found", r.found === true && r.pageIndex === 1, JSON.string
 r = match("definition of policy goals", 0, true);
 check("strict page 0: not found", r.found === false, JSON.stringify(r));
 
+// --- a garbled FIRST word is rescued by dropping leading words ---
+r = match("the analysis was set to extract technical", 0, true);
+check("garbled first word: rescued", r.found === true && (r.matched_words || 0) >= 5, JSON.stringify(r));
+
+// --- an unrelated phrase must not fuzzy-match a sentence on shared stopwords ---
+r = match("this murder must continue", 0, true);
+check("unrelated phrase: no full-sentence fuzzy", !(r.fuzzy && (r.matched_words || 0) >= 3), JSON.stringify(r));
+
 // --- one-word heading (Title trigger) ---
 r = match("Introduction", 1, true);
 check("1-word heading: found", r.found === true && r.matched_words === 1, JSON.stringify(r));

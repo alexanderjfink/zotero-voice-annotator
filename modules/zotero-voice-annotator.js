@@ -7,6 +7,8 @@ const VoiceAnnotator = {
   id: "zotero-voice-annotator@alexanderjfink.github.io",
   rootURI: null,
   menuItems: [],
+  dbgLines: [],
+  dbgPath: null,
 
   // Live voice annotation state
   live: {
@@ -29,6 +31,9 @@ const VoiceAnnotator = {
     streamDone: false,
     polling: false,          // guards against overlapping poll invocations
     lastAnnotationID: null,  // id of the most recent annotation (for undo)
+    stickyUntil: 0,          // keep a result/failure stage on screen until then
+    lastMatchError: "",      // error text reported by the matcher helper
+    lastStageText: "",       // last stage shown in the overlay
     prefObservers: [],       // Symbols to unregister on shutdown
     toolbarButtons: [],      // [{ reader, button }]
     overlayDocs: []          // iframe documents that received an overlay
@@ -136,6 +141,44 @@ const VoiceAnnotator = {
     const levels = { debug: 0, info: 1, warn: 2, error: 3 };
     if (levels[level] >= levels[logLevel]) {
       Zotero.debug(`[ZoteroVoiceAnnotator] ${level.toUpperCase()}: ${args.map(a => this.formatLogArg(a)).join(" ")}`);
+    }
+  },
+
+  // Always-on diagnostic log for the live pipeline. Written to a file in
+  // Zotero's temp directory (zva_live.log) because the debug console is not
+  // available while the user is talking to the PDF reader.
+  dbg(...args) {
+    const msg = args.map(a => this.formatLogArg(a)).join(" ");
+    this.log("info", msg);
+    try {
+      this.dbgLines.push(`${new Date().toISOString()} ${msg}`);
+      if (this.dbgLines.length > 500) this.dbgLines.splice(0, 100);
+      if (!this.dbgPath) {
+        const f = Zotero.getTempDirectory();
+        f.append("zva_live.log");
+        this.dbgPath = f.path;
+      }
+      // IOUtils isn't importable in this Zotero build (see copyResourceToFile),
+      // so keep the buffer in memory and rewrite the small file each time.
+      Zotero.File.putContentsAsync(this.dbgPath, this.dbgLines.join("\n") + "\n").catch(() => {});
+    } catch (e) {}
+  },
+
+  // Show a macOS/Zotero notification card. Used to report live-mode failures
+  // that would otherwise be invisible (the overlay may be hidden or reset).
+  notifyLive(title, body, tone) {
+    this.dbg(`NOTIFY[${tone || "info"}] ${title}${body ? " :: " + body : ""}`);
+    try {
+      const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+      pw.changeHeadline(title);
+      if (body) {
+        const text = String(body);
+        pw.addDescription(text.length > 200 ? text.slice(0, 197) + "…" : text);
+      }
+      pw.show();
+      pw.startCloseTimer(tone === "error" ? 12000 : 6000);
+    } catch (e) {
+      this.log("error", "notifyLive:", e);
     }
   },
 
@@ -653,18 +696,23 @@ const VoiceAnnotator = {
     } catch (e) {}
   },
 
-  // Set the overlay status to a specific processing stage.
-  setOverlayStage(doc, text, color) {
+  // Set the overlay status to a specific processing stage. Passing stickyMs
+  // keeps the message on screen (a result or failure) instead of letting the
+  // next idle update replace it immediately with "Listening…".
+  setOverlayStage(doc, text, color, stickyMs) {
     try {
       const el = doc && doc.getElementById("zva-overlay-status");
       if (!el) return;
       el.textContent = text;
       el.style.color = color || "#e67e22";
+      el.style.fontWeight = stickyMs ? "700" : "600";
+      this.live.lastStageText = text;
+      this.live.stickyUntil = stickyMs ? Date.now() + stickyMs : 0;
     } catch (e) {}
   },
 
   // Set one of the detail lines ("search" or "comment") to a label + text.
-  updateOverlayField(doc, field, label, text) {
+  updateOverlayField(doc, field, label, text, color) {
     try {
       const el = doc && doc.getElementById("zva-overlay-" + field);
       if (!el) return;
@@ -675,6 +723,7 @@ const VoiceAnnotator = {
       }
       el.style.display = "";
       el.textContent = label + ": " + text;
+      if (color) el.style.color = color;
     } catch (e) {}
   },
 
@@ -807,6 +856,13 @@ const VoiceAnnotator = {
       const overlay = doc && doc.getElementById("zva-overlay");
       const el = overlay && overlay.querySelector("#zva-overlay-status");
       if (!el) return;
+      // A sticky result/failure message wins until it expires, so the user can
+      // read what happened after the utterance finished.
+      if (this.live.stickyUntil && Date.now() < this.live.stickyUntil
+          && (status === "listening" || status === "idle")) {
+        return;
+      }
+      this.live.stickyUntil = 0;
       const map = {
         idle: ["Idle", "#888"],
         loading: ["Loading model…", "#3498db"],
@@ -817,6 +873,7 @@ const VoiceAnnotator = {
       const [text, color] = map[status] || map.idle;
       el.textContent = text;
       el.style.color = color;
+      el.style.fontWeight = "600";
     } catch (e) {
       // Dead object: ignore.
     }
@@ -1039,6 +1096,17 @@ const VoiceAnnotator = {
     // make every new session silently fail to start. Kill any orphans first.
     await this.killLingeringStreams();
     this.live.capturing = true;
+    // Fresh diagnostic log per live session (read zva_live.log in Zotero's temp
+    // directory to see exactly what the pipeline did).
+    try {
+      this.dbgPath = null;
+      this.dbgLines = [`=== live session ${new Date().toISOString()} ===`];
+      const logFile = Zotero.getTempDirectory();
+      logFile.append("zva_live.log");
+      this.dbgPath = logFile.path;
+      await Zotero.File.putContentsAsync(logFile.path, this.dbgLines.join("\n") + "\n");
+    } catch (e) {}
+    this.dbg(`START pdf="${this.live.pdfPath}" model=${model} flush=${flushInterval}`);
 
     try {
       if (backend === "helper") {
@@ -1245,8 +1313,9 @@ const VoiceAnnotator = {
       await this.runCommand(pythonPath, [helperPath, "doctor", "--output", tmpFile.path]);
       const output = await Zotero.File.getContentsAsync(tmpFile);
       tmpFile.remove(false);
-      const header = `Voice Annotator diagnostics\nPython: ${pythonPath}\nHelper: ${helperPath}\nPlatform: ${Zotero.isMac ? "macOS" : Zotero.isWin ? "Windows" : "Linux"}\n\n`;
-      const text = header + output;
+      const logTail = (this.dbgLines || []).slice(-40).join("\n");
+      const header = `Voice Annotator diagnostics\nPython: ${pythonPath}\nHelper: ${helperPath}\nPlatform: ${Zotero.isMac ? "macOS" : Zotero.isWin ? "Windows" : "Linux"}\nLive log: ${this.dbgPath || "(none yet)"}\n\n`;
+      const text = header + output + (logTail ? `\n\n--- recent live log ---\n${logTail}` : "");
       const clipboard = Components.classes["@mozilla.org/widget/clipboardhelper;1"]
         .getService(Components.interfaces.nsIClipboardHelper);
       clipboard.copyString(text);
@@ -1642,7 +1711,7 @@ const VoiceAnnotator = {
           });
         }
         this.live.lastWordTime = Date.now();
-        this.log("info", `Live: utterance +${obj.words.length} words (total ${this.live.words.length})`);
+        this.dbg(`UTTERANCE +${obj.words.length} words (total ${this.live.words.length}): "${obj.words.map(w => w.word).join(" ")}"`);
         this.updateOverlayTranscript(obj.words.map(w => w.word).join(" "));
         const doc = this.getReaderDoc(this.live.reader);
         if (doc) this.setOverlayStage(doc, "Analyzing utterance…", "#e67e22");
@@ -1714,6 +1783,19 @@ const VoiceAnnotator = {
           this.live.lastWaitLog = now;
           this.log("info", `Live: ${stillPending.length} trigger(s) pending; waiting for content (${boundaryLimit} words)`);
         }
+        // A trigger with no quote after it would otherwise wait silently
+        // forever: say so once, so the user knows to repeat the sentence.
+        for (const t of stillPending) {
+          if (!t.warned && t.detectedAt && now - t.detectedAt > 12000) {
+            t.warned = true;
+            this.dbg(`TRIGGER "${t.phrase}" still has no quote after 12s`);
+            this.notifyLive(
+              "Voice Annotator: no quote heard",
+              `Heard the trigger "${t.phrase}" but no quote after it. Say the trigger again followed by the sentence.`,
+              "error"
+            );
+          }
+        }
         if (doc) this.setOverlayStage(doc, `${stillPending.length} trigger(s) waiting for quote words…`, "#e67e22");
       } else if (!resolvedAny) {
         // Nothing to resolve in this pass; return to the idle state.
@@ -1743,9 +1825,11 @@ const VoiceAnnotator = {
         endWordIndex: end,
         phrase: o.phrase,
         color: o.color,
-        resolved: false
+        resolved: false,
+        detectedAt: Date.now(),
+        warned: false
       });
-      this.log("info", `Live trigger '${o.phrase}' detected at word ${start}; content: "${this.live.words.slice(end, end + 8).map(w => w.word).join(" ")}"`);
+      this.dbg(`TRIGGER "${o.phrase}" at word ${start}; content: "${this.live.words.slice(end, end + 8).map(w => w.word).join(" ")}"`);
     }
     this.live.scannedWords = this.live.words.length;
   },
@@ -1758,6 +1842,8 @@ const VoiceAnnotator = {
 
       const doc = this.getReaderDoc(this.live.reader);
       const fullPhrase = contentWords.map(w => w.word).join(" ");
+      const pageHint = this.getCurrentReaderPage(this.live.reader);
+      this.dbg(`RESOLVE trigger="${occ.phrase}" words=${contentWords.length} page=${pageHint === undefined ? "?" : pageHint} phrase="${fullPhrase}"`);
       if (doc) {
         this.setOverlayStage(doc, `Matching quote in PDF… (trigger: ${occ.phrase})`);
         this.updateOverlayField(doc, "search", "Search", fullPhrase);
@@ -1770,41 +1856,50 @@ const VoiceAnnotator = {
       // falls back to a sentence-level fuzzy match for imperfect live
       // transcriptions.
       const probe = contentWords.slice(0, Math.min(6, contentWords.length)).map(w => w.word).join(" ");
-      this.log("info", `Live: matching '${probe}'`);
-      const pageHint = this.getCurrentReaderPage(this.live.reader);
-      this.log("info", `Live: current page ${pageHint !== undefined ? pageHint + 1 : "unknown"}`);
       let m = await this.matchQuoteInPDF(this.live.pdfPath, probe, pageHint, true);
       // If the strict page restriction failed (stale/wrong page, or the
       // transcription spilled past a page turn), retry across the whole PDF
       // so a page miscue can't block all annotations.
       if (!m && pageHint !== undefined) {
         if (doc) this.setOverlayStage(doc, "No match on this page — searching whole PDF…");
-        this.log("info", "Live: no match on current page; retrying across the whole PDF");
+        this.dbg("RESOLVE no match on current page; retrying across the whole PDF");
         m = await this.matchQuoteInPDF(this.live.pdfPath, probe, undefined, false);
+      }
+      // Still nothing: a short window can be unlucky when the first words were
+      // mis-heard. Retry once with a longer window (the matcher still tries
+      // progressively shorter prefixes, so this can only add matches).
+      if (!m && contentWords.length > 6) {
+        const longProbe = contentWords.slice(0, Math.min(12, contentWords.length)).map(w => w.word).join(" ");
+        if (doc) this.setOverlayStage(doc, "Retrying with the longer phrase…");
+        this.dbg(`RESOLVE retrying with longer phrase: "${longProbe}"`);
+        m = await this.matchQuoteInPDF(this.live.pdfPath, longProbe, pageHint, true);
+        if (!m && pageHint !== undefined) {
+          m = await this.matchQuoteInPDF(this.live.pdfPath, longProbe, undefined, false);
+        }
       }
 
       // Fuzzy fallback: highlight the best-overlap sentence directly.
       if (m && m.fuzzy) {
-        this.log("info", `Live: fuzzy match (${m.matchedWords} words overlap): ${m.sentence}`);
+        this.dbg(`RESOLVE fuzzy (${m.matchedWords} words overlap) p.${m.pageIndex}: ${m.sentence}`);
         // Commentary = the spoken words that aren't part of the matched
         // sentence (i.e., everything said after the quote), matching the
         // batch behavior of attaching only the extra commentary as a note.
         const commentary = this.extractLiveCommentary(contentWords, m.sentence);
         if (doc) {
-          this.updateOverlayField(doc, "match", "Found", m.sentence);
+          this.updateOverlayField(doc, "match", "Found", m.sentence, "#23663a");
           this.updateOverlayField(doc, "comment", "Comment", commentary || "(none)");
-          this.setOverlayStage(doc, `Matched (fuzzy, p.${(m.pageIndex ?? 0) + 1}) — creating highlight…`);
+          this.setOverlayStage(doc, `Matched (fuzzy, p.${this.pageText(m)}) — creating highlight…`);
         }
         const appendToExisting = Zotero.Prefs.get("extensions.zotero-voice-annotator.skipDuplicates", true) !== false;
         const existingAnnotation = appendToExisting ? await this.findExistingAnnotation(this.live.pdfItem, m.sentence, m) : null;
         if (existingAnnotation) {
           await this.appendCommentaryToAnnotation(existingAnnotation, commentary);
-          this.log("info", "Live: appended commentary (fuzzy):", m.sentence);
-          if (doc) this.setOverlayStage(doc, `Appended comment (p.${(m.pageIndex ?? 0) + 1})`, "#2ecc71");
+          this.dbg("RESOLVE appended commentary (fuzzy)");
+          if (doc) this.setOverlayStage(doc, `Appended comment (p.${this.pageText(m)}) — already highlighted`, "#2ecc71", 8000);
         } else {
           await this.createHighlightAnnotation(this.live.pdfItem, m.sentence, commentary, m, occ.color);
-          this.log("info", `Live: created annotation (fuzzy): ${m.sentence} | commentary: "${commentary}"`);
-          if (doc) this.setOverlayStage(doc, `Added annotation (p.${(m.pageIndex ?? 0) + 1})`, "#2ecc71");
+          this.dbg(`RESOLVE created annotation (fuzzy) p.${m.pageIndex} comment="${commentary}"`);
+          if (doc) this.setOverlayStage(doc, `Added annotation (p.${this.pageText(m)})`, "#2ecc71", 8000);
         }
         return;
       }
@@ -1815,12 +1910,23 @@ const VoiceAnnotator = {
       // arbitrary single-word highlights.
       const minMatch = /title/i.test(occ.phrase) ? 1 : 2;
       if (matchedCount < minMatch) {
-        this.log("info", `Live trigger '${occ.phrase}' at word ${occ.startWordIndex} has no reliable match (${matchedCount} word(s)); skipping`);
-        if (doc) this.setOverlayStage(doc, `No reliable match (${matchedCount} word) — skipped`, "#c0392b");
+        const reason = this.live.lastMatchError
+          ? `Matcher error: ${this.live.lastMatchError}`
+          : (m ? `Only ${matchedCount} word(s) matched` : "Phrase not found in the PDF");
+        this.dbg(`RESOLVE FAILED trigger="${occ.phrase}" matched=${matchedCount} reason="${reason}" page=${pageHint === undefined ? "?" : pageHint}`);
+        if (doc) {
+          this.setOverlayStage(doc, `Not highlighted — ${reason}`, "#c0392b", 15000);
+          this.updateOverlayField(doc, "match", "Result", `Not found — ${reason}`, "#c0392b");
+        }
+        this.notifyLive(
+          "Voice Annotator: no highlight",
+          `Could not find this in the PDF: "${this.shorten(fullPhrase, 110)}" (${reason})`,
+          "error"
+        );
         return;
       }
-      this.log("info", `Live: matched ${matchedCount} words`);
-      if (doc) this.updateOverlayField(doc, "match", "Found", m.sentence || "");
+      this.dbg(`RESOLVE matched ${matchedCount} words p.${m.pageIndex}: ${m.sentence}`);
+      if (doc) this.updateOverlayField(doc, "match", "Found", m.sentence || "", "#23663a");
 
       const segment = {
         trigger: occ.phrase,
@@ -1833,7 +1939,23 @@ const VoiceAnnotator = {
       await this.annotateLiveSegment(segment);
     } catch (e) {
       this.log("error", "resolveLiveTrigger:", e);
+      this.dbg(`RESOLVE EXCEPTION: ${e && e.message ? e.message : e}\n${e && e.stack ? e.stack : ""}`);
+      const doc = this.getReaderDoc(this.live.reader);
+      if (doc) this.setOverlayStage(doc, `Voice annotation failed — ${e.message || e}`, "#c0392b", 15000);
+      this.notifyLive("Voice Annotator: annotation failed", (e && e.message) || String(e), "error");
     }
+  },
+
+  // Page label for display ("p.13").
+  pageText(m) {
+    if (!m) return "?";
+    if (m.pageLabel && String(m.pageLabel).trim()) return String(m.pageLabel);
+    return String(((m.pageIndex ?? 0) + 1));
+  },
+
+  shorten(text, max) {
+    const s = String(text || "").replace(/\s+/g, " ").trim();
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
   },
 
   // Given the spoken content words after a trigger and the PDF sentence that
@@ -1868,7 +1990,7 @@ const VoiceAnnotator = {
     const pdfItem = this.live.pdfItem;
     const pageHint = this.getCurrentReaderPage(this.live.reader);
     const doc = this.getReaderDoc(this.live.reader);
-    this.log("info", `Live segment for trigger '${segment.trigger}': quote='${segment.quoteCandidate}'`);
+    this.dbg(`SEGMENT trigger="${segment.trigger}" matched=${segment.matchedCount} quote="${segment.quoteCandidate}" comment="${segment.commentary || ""}"`);
     if (doc) {
       this.setOverlayStage(doc, `Matching quote in PDF… (trigger: ${segment.trigger})`);
       this.updateOverlayField(doc, "search", "Search", segment.quoteCandidate);
@@ -1880,13 +2002,22 @@ const VoiceAnnotator = {
       match = await this.matchQuoteInPDF(pdfPath, segment.quoteCandidate, undefined, false);
     }
     if (!match) {
-      this.log("warn", "Live: no match for quote:", segment.quoteCandidate);
-      if (doc) this.setOverlayStage(doc, "No match in PDF — skipped", "#c0392b");
+      const reason = this.live.lastMatchError || "Phrase not found in the PDF";
+      this.dbg(`SEGMENT no match: ${reason}`);
+      if (doc) {
+        this.setOverlayStage(doc, `Not highlighted — ${reason}`, "#c0392b", 15000);
+        this.updateOverlayField(doc, "match", "Result", `Not found — ${reason}`, "#c0392b");
+      }
+      this.notifyLive(
+        "Voice Annotator: no highlight",
+        `Could not find: "${this.shorten(segment.quoteCandidate, 110)}" (${reason})`,
+        "error"
+      );
       return;
     }
     if (doc) {
-      this.updateOverlayField(doc, "match", "Found", match.sentence || "");
-      this.setOverlayStage(doc, `Matched (p.${(match.pageIndex ?? 0) + 1}) — building highlight…`);
+      this.updateOverlayField(doc, "match", "Found", match.sentence || "", "#23663a");
+      this.setOverlayStage(doc, `Matched (p.${this.pageText(match)}, ${match.matchedWords || 0} words) — building highlight…`);
     }
 
     const expanded = this.expandQuoteToSpokenWords(segment, match);
@@ -1904,20 +2035,26 @@ const VoiceAnnotator = {
     if (doc) {
       this.updateOverlayField(doc, "search", "Search", quoteCandidate || segment.quoteCandidate);
       this.updateOverlayField(doc, "comment", "Comment", commentary || "(none)");
-      this.updateOverlayField(doc, "match", "Found", finalMatch.sentence || match.sentence || "");
-      this.setOverlayStage(doc, `Creating highlight (p.${(finalMatch.pageIndex ?? 0) + 1})…`);
+      this.updateOverlayField(doc, "match", "Found", finalMatch.sentence || match.sentence || "", "#23663a");
+      this.setOverlayStage(doc, `Creating highlight (p.${this.pageText(finalMatch)})…`);
     }
 
-    const appendToExisting = Zotero.Prefs.get("extensions.zotero-voice-annotator.skipDuplicates", true) !== false;
-    const existingAnnotation = appendToExisting ? await this.findExistingAnnotation(pdfItem, finalMatch.sentence, finalMatch) : null;
-    if (existingAnnotation) {
-      await this.appendCommentaryToAnnotation(existingAnnotation, commentary);
-      this.log("info", "Live: appended commentary:", finalMatch.sentence);
-      if (doc) this.setOverlayStage(doc, `Appended comment (p.${(finalMatch.pageIndex ?? 0) + 1})`, "#2ecc71");
-    } else {
-      await this.createHighlightAnnotation(pdfItem, finalMatch.sentence, commentary, finalMatch, segment.color);
-      this.log("info", `Live: created annotation: ${finalMatch.sentence} | commentary: "${commentary}"`);
-      if (doc) this.setOverlayStage(doc, `Added annotation (p.${(finalMatch.pageIndex ?? 0) + 1})`, "#2ecc71");
+    try {
+      const appendToExisting = Zotero.Prefs.get("extensions.zotero-voice-annotator.skipDuplicates", true) !== false;
+      const existingAnnotation = appendToExisting ? await this.findExistingAnnotation(pdfItem, finalMatch.sentence, finalMatch) : null;
+      if (existingAnnotation) {
+        await this.appendCommentaryToAnnotation(existingAnnotation, commentary);
+        this.dbg(`SEGMENT appended commentary p.${finalMatch.pageIndex}`);
+        if (doc) this.setOverlayStage(doc, `Appended comment (p.${this.pageText(finalMatch)}) — already highlighted`, "#2ecc71", 8000);
+      } else {
+        const ann = await this.createHighlightAnnotation(pdfItem, finalMatch.sentence, commentary, finalMatch, segment.color);
+        this.dbg(`SEGMENT created annotation key=${ann?.key || "?"} p.${finalMatch.pageIndex} rects=${JSON.stringify(finalMatch.rects)}`);
+        if (doc) this.setOverlayStage(doc, `Added annotation (p.${this.pageText(finalMatch)})`, "#2ecc71", 8000);
+      }
+    } catch (e) {
+      this.dbg(`SEGMENT ANNOTATION ERROR: ${e && e.message ? e.message : e}`);
+      if (doc) this.setOverlayStage(doc, `Could not save highlight — ${e.message || e}`, "#c0392b", 15000);
+      this.notifyLive("Voice Annotator: could not save", (e && e.message) || String(e), "error");
     }
   },
 
@@ -2669,6 +2806,7 @@ const VoiceAnnotator = {
   },
 
   async matchQuoteInPDF(pdfPath, quoteCandidate, pageHint, strictPage) {
+    this.live.lastMatchError = "";
     const pythonPath = this.getPythonPath();
     const helperPath = this.getHelperScriptPath();
 
@@ -2682,16 +2820,24 @@ const VoiceAnnotator = {
       if (strictPage) args.push("--strict-page");
     }
 
-    this.log("debug", "Matching quote:", quoteCandidate);
-    await this.runCommand(pythonPath, args);
+    this.dbg(`MATCH quote="${quoteCandidate}" page=${pageHint ?? "any"}${strictPage ? " (strict)" : ""} pdf=${pdfPath}`);
 
-    const output = await Zotero.File.getContentsAsync(tmpFile);
-    tmpFile.remove(false);
+    let output = "";
+    try {
+      await this.runCommand(pythonPath, args);
+      output = await Zotero.File.getContentsAsync(tmpFile);
+    } catch (e) {
+      this.live.lastMatchError = e && e.message ? e.message : String(e);
+      this.dbg(`MATCH ERROR: ${this.live.lastMatchError}`);
+      try { tmpFile.remove(false); } catch (e2) {}
+      return null;
+    }
+    try { tmpFile.remove(false); } catch (e) {}
 
     try {
       const json = JSON.parse(output);
-      this.log("debug", "Match result:", json);
       if (json.found) {
+        this.dbg(`MATCH OK fuzzy=${!!json.fuzzy} words=${json.matched_words || 0} page=${json.pageIndex} sentence="${String(json.sentence || "").slice(0, 120)}"`);
         return {
           sentence: json.sentence,
           pageIndex: json.pageIndex,
@@ -2702,12 +2848,12 @@ const VoiceAnnotator = {
           fuzzy: !!json.fuzzy
         };
       }
-      // Diagnostic: show exactly what the helper returned so a failure here
-      // isn't invisible.
-      this.log("info", `Match helper reported no match. Raw output: ${output}`);
+      this.live.lastMatchError = json.error || "Quote not found in PDF";
+      this.dbg(`MATCH NONE: ${output.trim().slice(0, 300)}`);
       return null;
     } catch (e) {
-      this.log("error", "Failed to parse match result:", e);
+      this.live.lastMatchError = `Unreadable matcher output: ${output.trim().slice(0, 200) || "(empty)"}`;
+      this.dbg(`MATCH PARSE ERROR: ${this.live.lastMatchError}`);
       return null;
     }
   },

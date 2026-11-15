@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -93,6 +94,24 @@ def normalize_word(word):
     return re.sub(r"[^\w\-]", "", word).lower()
 
 
+# A sentence ends with . ! ? optionally followed by a closing quote/bracket
+# and a footnote number glued to the word (PDF text extraction often yields
+# "continue.26", which a plain endswith(".") check misses — that made the
+# "sentence" run across several real sentences).
+_SENTENCE_END = re.compile(r"([.!?])[\"'”’)\]]*(\d{1,4})?$")
+
+
+def ends_sentence(word):
+    w = (word or "").strip()
+    m = _SENTENCE_END.search(w)
+    if not m:
+        return False
+    # "solution.31" ends a sentence; "2.0" is a decimal number.
+    if m.group(2) and m.start(1) > 0 and w[m.start(1) - 1].isdigit():
+        return False
+    return True
+
+
 def words_match(spoken_word, pdf_word):
     """Check if spoken word matches PDF word, allowing hyphenation differences."""
     s = spoken_word.replace("-", "")
@@ -136,38 +155,77 @@ def find_quote_in_words(words, quote_text, page_hint=None):
         return None
 
     max_words = min(6, len(quote_words))
-    min_words = min(1, len(quote_words))
 
-    # Optionally prioritize a page
-    search_words = words
+    # Search order: the page the reader is on first, then the rest of the
+    # document. Keep each word's ORIGINAL index alongside it: the expansion
+    # helpers take indices into `words`, so using positions in this reordered
+    # list would point at the wrong sentence (and produce wrong rects).
     if page_hint is not None:
-        search_words = [w for w in words if w["page"] == page_hint] + [w for w in words if w["page"] != page_hint]
+        order = [i for i, w in enumerate(words) if w["page"] == page_hint]
+        order += [i for i, w in enumerate(words) if w["page"] != page_hint]
+    else:
+        order = list(range(len(words)))
+
+    # Index the first word of a candidate run so a probe doesn't scan the whole
+    # document for every length (which made whole-PDF fallback noticeably slow).
+    positions_by_word = {}
+    for pos, wi in enumerate(order):
+        norm = words[wi]["normalized"]
+        if not norm:
+            continue
+        for key in {norm, norm.replace("-", "")}:
+            positions_by_word.setdefault(key, []).append(pos)
 
     best_match = None
-    best_matched_count = 0
+    best_key = None
 
-    for count in range(max_words, min_words - 1, -1):
-        probe = quote_words[:count]
-        for i in range(len(search_words) - count + 1):
-            candidate = search_words[i:i + count]
-            if all(words_match(probe[j], candidate[j]["normalized"]) for j in range(count)):
+    # Live transcription often garbles the FIRST word of the phrase while the
+    # rest is clean, so try dropping up to two leading words as well.
+    max_lead = min(2, max(0, len(quote_words) - 2))
+    for lead in range(max_lead + 1):
+        probe_words = quote_words[lead:lead + max_words]
+        if not probe_words:
+            continue
+        for count in range(len(probe_words), 0, -1):
+            # Dropping leading words is only a rescue for a garbled start; a
+            # short remainder would let a wrong-page fragment match.
+            if lead > 0 and count < 4:
+                break
+            probe = probe_words[:count]
+            expanded = None
+            first_key = probe[0].replace("-", "")
+            for pos in positions_by_word.get(probe[0], []) + positions_by_word.get(first_key, []):
+                if pos + count > len(order):
+                    continue
+                idxs = order[pos:pos + count]
+                # A quote must be contiguous in reading order on one page.
+                if any(idxs[j] + 1 != idxs[j + 1] for j in range(count - 1)):
+                    continue
+                if not all(words_match(probe[j], words[idxs[j]]["normalized"]) for j in range(1, count)):
+                    continue
+                start = idxs[0]
                 # Short matches (titles, single terms) should not expand into the
                 # following sentence when the title lacks ending punctuation.
                 if count <= 3:
-                    expanded = match_from_words(words, i, count)
+                    expanded = match_from_words(words, start, count)
                 else:
-                    expanded = expand_to_sentence(words, i, count)
-                if expanded and (best_match is None or count > best_matched_count):
+                    expanded = expand_to_sentence(words, start, count)
+                if expanded:
+                    break
+            if expanded:
+                key = (count, -lead)
+                if best_key is None or key > best_key:
+                    best_key = key
                     best_match = expanded
-                    best_matched_count = count
-        if best_match:
-            break
+                break
 
     if not best_match:
         return None
+    lead = -best_key[1]
+    best_matched_count = best_key[0]
 
     # Commentary is everything after matched words in the original quote
-    commentary_words = quote_text.split()[best_matched_count:]
+    commentary_words = quote_text.split()[lead + best_matched_count:]
     best_match["commentary"] = " ".join(commentary_words).strip()
     return best_match
 
@@ -215,20 +273,29 @@ def match_from_words(words, match_start, match_count):
 
 
 def expand_to_sentence(words, match_start, match_count):
-    """Expand match to sentence boundaries using punctuation."""
-    # Find sentence start: go back until a sentence ender
+    """Expand match to sentence boundaries using punctuation.
+
+    Expansion never crosses a page boundary: a highlight's rects are relative
+    to one page, so words from another page would be drawn in the wrong place.
+    """
+    page = words[match_start]["page"]
+    max_sentence_words = 60
+
+    # Find sentence start: go back until a sentence ender or the page start
     start = match_start
-    while start > 0:
-        prev_word = words[start - 1]["text"]
-        if prev_word.endswith((".", "!", "?")):
+    while start > 0 and match_start - start < max_sentence_words:
+        if words[start - 1]["page"] != page:
+            break
+        if ends_sentence(words[start - 1]["text"]):
             break
         start -= 1
 
     # Find sentence end
     end = match_start + match_count
-    while end < len(words):
-        curr_word = words[end - 1]["text"]
-        if curr_word.endswith((".", "!", "?")):
+    while end < len(words) and end - start < max_sentence_words:
+        if words[end]["page"] != page:
+            break
+        if ends_sentence(words[end - 1]["text"]):
             break
         end += 1
 
@@ -276,17 +343,21 @@ def match_quote(args):
         # spoken phrase. If only a small fragment matches exactly (e.g.
         # "means that we" out of an 11-word phrase), prefer a full-sentence
         # fuzzy match so the whole sentence gets highlighted.
-        if result and matched >= 3 and matched >= 0.6 * spoken_len:
+        if result and matched >= 3 and matched >= 0.8 * spoken_len:
             write_output(args.output, {**result, "found": True})
             return
 
-        fuzzy = fuzzy_sentence_match(words, args.quote, args.page_hint)
-        if fuzzy:
+        # A near-complete fuzzy sentence explains more of what was said than a
+        # short exact fragment, so it produces the more useful highlight.
+        fuzzy = fuzzy_sentence_match(words, args.quote, args.page_hint) if spoken_len >= 3 else None
+        if fuzzy and (not result or fuzzy.get("matched_words", 0) > matched):
             write_output(args.output, {**fuzzy, "found": True, "fuzzy": True})
             return
 
         if result:
             write_output(args.output, {**result, "found": True})
+        elif fuzzy:
+            write_output(args.output, {**fuzzy, "found": True, "fuzzy": True})
         else:
             write_output(args.output, {"found": False, "error": "Quote not found in PDF"})
     except Exception as e:
@@ -300,15 +371,27 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
     if len(spoken) < min_overlap:
         return None
 
-    # Split the PDF words into sentences at . ! ?
+    # Split the PDF words into sentences at . ! ? (footnote numbers included),
+    # never crossing a page boundary.
     sentence_ranges = []
     cur_start = 0
     for i, w in enumerate(words):
-        if w["text"].endswith((".", "!", "?")):
+        if i > cur_start and w["page"] != words[cur_start]["page"]:
+            sentence_ranges.append((cur_start, i))
+            cur_start = i
+        if ends_sentence(w["text"]):
             sentence_ranges.append((cur_start, i + 1))
             cur_start = i + 1
     if cur_start < len(words):
         sentence_ranges.append((cur_start, len(words)))
+
+    # A fuzzy match must explain a decent share of what was said, otherwise a
+    # couple of common words ("this", "must") pick a completely unrelated
+    # sentence and highlight it.
+    required = min_overlap
+    if len(spoken) >= 3:
+        required = max(3, int(math.ceil(len(spoken) * 0.4)))
+    required = min(required, len(spoken))
 
     best = None
     best_score = 0
@@ -327,7 +410,7 @@ def fuzzy_sentence_match(words, quote_text, page_hint=None, min_overlap=2):
             continue
         # Count distinct spoken words present in this sentence
         present = sum(1 for wn in spoken if wn in norm_set)
-        if present < min_overlap:
+        if present < required:
             continue
         # Strongly prefer sentences whose beginning matches the beginning of
         # the spoken phrase (the user reads from the sentence start). This
