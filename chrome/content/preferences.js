@@ -391,7 +391,11 @@
     checkSetup: () => callModule("checkSetup"),
     testTranscription: () => callModule("testTranscription"),
     copyDiagnostics: () => callModule("copyDiagnostics"),
-    testNotification: () => callModule("testNotification"),
+    testNotification: async () => {
+      const result = await callModule("testNotification");
+      const el = document.getElementById("zva-testResult");
+      if (el) el.textContent = typeof result === "string" ? result : "Requested.";
+    },
     clearModels: () => callModule("clearModels"),
     resetOverlayPosition: () => {
       SP("liveOverlayPos", "");
