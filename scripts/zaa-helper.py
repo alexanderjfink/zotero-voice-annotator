@@ -570,7 +570,7 @@ def stream(args):
     window_seconds = 20.0
     pause_seconds = max(0.4, float(getattr(args, "pause", None) or 3.0))
     max_seconds = float(getattr(args, "max_seconds", None) or 7200)  # safety cap
-    silence_rms = 0.004
+    silence_rms = 0.001  # low: only gates true silence; speech is confirmed by words
 
     if args.stop_file and os.path.exists(args.stop_file):
         try:
@@ -583,8 +583,9 @@ def stream(args):
     abs_total = 0                             # samples recorded (monotonic)
     abs_partial = 0                           # samples emitted as interim partials
     utterance_end = 0                         # absolute sample where last utterance ended
-    last_speech = time.monotonic()            # wall clock of last non-silent frame
+    last_speech = time.monotonic()            # wall clock of last confirmed speech
     speech_since_utterance = False
+    energy_since_flush = True                 # any frame above the silence gate
 
     def trim_buffer():
         nonlocal buffer, buffer_start
@@ -593,11 +594,11 @@ def stream(args):
             buffer = buffer[keep_from - buffer_start:]
             buffer_start = keep_from
 
-    def transcribe_words(model, audio, offset, beam):
+    def transcribe_words(model, audio, offset, beam, vad=True):
         try:
             segments, _info = model.transcribe(
                 audio, beam_size=beam, word_timestamps=True,
-                condition_on_previous_text=False, vad_filter=True,
+                condition_on_previous_text=False, vad_filter=vad,
                 language=(getattr(args, "language", None) or None),
             )
         except Exception as e:
@@ -626,9 +627,15 @@ def stream(args):
         return out
 
     def do_partial():
-        nonlocal abs_partial
+        nonlocal abs_partial, last_speech, speech_since_utterance, energy_since_flush
         if abs_total - abs_partial < min_chunk * sample_rate:
             return
+        if not energy_since_flush:
+            # Pure silence since the last flush: skip the transcription work.
+            abs_partial = abs_total
+            trim_buffer()
+            return
+        energy_since_flush = False
         t_start = max(buffer_start, abs_total - int(window_seconds * sample_rate))
         audio = buffer[t_start - buffer_start:]
         if audio.size == 0:
@@ -638,6 +645,9 @@ def stream(args):
         emit_from = abs_partial / sample_rate
         new_words = [w for w in words if w["start"] >= emit_from]
         if new_words:
+            # Confirmed speech: the partial model actually produced new words.
+            last_speech = time.monotonic()
+            speech_since_utterance = True
             emit({"type": "words", "words": new_words})
         abs_partial = abs_total
 
@@ -655,6 +665,13 @@ def stream(args):
             return
         offset = t_start / sample_rate
         words = transcribe_words(final_model, audio, offset, beam=5)
+        # Fallback: if the accurate model produced nothing, use the fast model
+        # (the same audio it already transcribed as partials) so an utterance is
+        # never silently dropped.
+        if not words and final_model is not partial_model:
+            words = transcribe_words(partial_model, audio, offset, beam=1)
+        if not words:
+            words = transcribe_words(final_model, audio, offset, beam=5, vad=False)
         if words:
             emit({"type": "utterance", "start": round(offset, 3), "words": words})
         utterance_end = abs_total
@@ -662,15 +679,14 @@ def stream(args):
         trim_buffer()
 
     def callback(indata, frames, time_info, status):
-        nonlocal buffer, abs_total, last_speech, speech_since_utterance
+        nonlocal buffer, abs_total, energy_since_flush
         buffer = np.concatenate([buffer, indata.reshape(-1)])
         abs_total += len(indata)
         try:
             if float(np.sqrt(np.mean(np.square(indata)))) > silence_rms:
-                last_speech = time.monotonic()
-                speech_since_utterance = True
+                energy_since_flush = True
         except Exception:
-            pass
+            energy_since_flush = True
 
     emit({"type": "ready"})
 
@@ -682,16 +698,11 @@ def stream(args):
                 now = time.monotonic()
                 if now - start_time > max_seconds:
                     break  # safety cap: never linger forever
-                speaking = (now - last_speech) <= pause_seconds
                 if now - last_flush >= flush_interval:
                     last_flush = now
-                    if speaking:
-                        do_partial()
-                    else:
-                        abs_partial = abs_total
-                        trim_buffer()
-                # Utterance ended after a pause
-                if not speaking and speech_since_utterance and (abs_total - utterance_end) >= int(min_chunk * sample_rate):
+                    do_partial()
+                # Utterance ended after a pause with confirmed speech pending
+                if (now - last_speech) > pause_seconds and speech_since_utterance and (abs_total - utterance_end) >= int(min_chunk * sample_rate):
                     do_utterance()
                 if args.stop_file and os.path.exists(args.stop_file):
                     break
