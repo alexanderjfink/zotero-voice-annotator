@@ -7,6 +7,9 @@ const VoiceAnnotator = {
   id: "zotero-voice-annotator@alexanderjfink.github.io",
   rootURI: null,
   menuItems: [],
+  // Bump on every build: written to the profile's zva-live.log at startup so
+  // it is possible to tell which build is actually running.
+  buildStamp: "2026-11-15T09:50Z",
   dbgLines: [],
   dbgPath: null,
 
@@ -34,6 +37,7 @@ const VoiceAnnotator = {
     stickyUntil: 0,          // keep a result/failure stage on screen until then
     lastMatchError: "",      // error text reported by the matcher helper
     continuation: null,      // {annotationID, pageLabel, fromWordIndex, until}
+    lastReportedIndex: 0,    // words already reported as "no trigger heard"
     lastStageText: "",       // last stage shown in the overlay
     prefObservers: [],       // Symbols to unregister on shutdown
     toolbarButtons: [],      // [{ reader, button }]
@@ -154,24 +158,31 @@ const VoiceAnnotator = {
     try {
       this.dbgLines.push(`${new Date().toISOString()} ${msg}`);
       if (this.dbgLines.length > 500) this.dbgLines.splice(0, 100);
-      if (!this.dbgPath) {
-        const f = Zotero.getTempDirectory();
-        f.append("zva_live.log");
-        this.dbgPath = f.path;
+      if (!this.dbgFile) {
+        // Profile directory, not the temp directory: temp is wiped and is easy
+        // to lose, and this file is needed after something went wrong.
+        this.dbgFile = Zotero.File.pathToFile(Zotero.Profile.dir);
+        this.dbgFile.append("zva-live.log");
+        this.dbgPath = this.dbgFile.path;
       }
       // IOUtils isn't importable in this Zotero build (see copyResourceToFile),
-      // so keep the buffer in memory and rewrite the small file each time.
-      Zotero.File.putContentsAsync(this.dbgPath, this.dbgLines.join("\n") + "\n").catch(() => {});
-    } catch (e) {}
+      // so keep the buffer in memory and rewrite the small file each time. Pass
+      // an nsIFile (the form used elsewhere in this plugin, and known to work
+      // here) and never fail silently.
+      Zotero.File.putContentsAsync(this.dbgFile, this.dbgLines.join("\n") + "\n")
+        .catch(e => Zotero.debug("[ZoteroVoiceAnnotator] live log write failed: " + e));
+    } catch (e) {
+      Zotero.debug("[ZoteroVoiceAnnotator] live log write threw: " + e);
+    }
   },
 
   // Show a macOS/Zotero notification card. Used to report live-mode failures
   // that would otherwise be invisible (the overlay may be hidden or reset).
   notifyLive(title, body, tone) {
     this.dbg(`NOTIFY[${tone || "info"}] ${title}${body ? " :: " + body : ""}`);
+    const text = String(body || "");
+    const clipped = text.length > 200 ? text.slice(0, 197) + "…" : text;
     try {
-      const text = String(body || "");
-      const clipped = text.length > 200 ? text.slice(0, 197) + "…" : text;
       // A regular Zotero notification popup (bottom-right of the main window).
       // Errors use the standard red cross line, like Zotero's own save errors.
       const pw = new Zotero.ProgressWindow({ closeOnClick: true });
@@ -184,14 +195,22 @@ const VoiceAnnotator = {
         pw.addDescription(clipped);
       }
       pw.startCloseTimer(tone === "error" ? 12000 : 6000);
+      this.dbg("NOTIFY shown via ProgressWindow");
     } catch (e) {
+      this.dbg(`NOTIFY ProgressWindow failed: ${e && e.message ? e.message : e}`);
       this.log("error", "notifyLive:", e);
+      // Last resort so a failure is never silent.
+      try {
+        const win = Zotero.getMainWindows()[0];
+        if (win) Zotero.alert(win, title || "Voice Annotator", text || "");
+      } catch (e2) {}
     }
   },
 
   async init({ id, version, rootURI }) {
     this.rootURI = rootURI;
     this.log("info", "Initializing Zotero Voice Annotator plugin");
+    this.dbg(`INIT build=${this.buildStamp} version=${version}`);
 
     // Migrate preferences saved under the old extensions.marginalvoice prefix
     await this.migrateLegacyPrefs();
@@ -1123,13 +1142,16 @@ const VoiceAnnotator = {
     // Fresh diagnostic log per live session (read zva_live.log in Zotero's temp
     // directory to see exactly what the pipeline did).
     try {
-      this.dbgPath = null;
-      this.dbgLines = [`=== live session ${new Date().toISOString()} ===`];
-      const logFile = Zotero.getTempDirectory();
-      logFile.append("zva_live.log");
+      // Keep any earlier lines (e.g. the INIT build line) at the top.
+      this.dbgLines.push(`=== live session ${new Date().toISOString()} ===`);
+      const logFile = Zotero.File.pathToFile(Zotero.Profile.dir);
+      logFile.append("zva-live.log");
+      this.dbgFile = logFile;
       this.dbgPath = logFile.path;
-      await Zotero.File.putContentsAsync(logFile.path, this.dbgLines.join("\n") + "\n");
-    } catch (e) {}
+      await Zotero.File.putContentsAsync(logFile, this.dbgLines.join("\n") + "\n");
+    } catch (e) {
+      Zotero.debug("[ZoteroVoiceAnnotator] could not start live log: " + e);
+    }
     this.dbg(`START pdf="${this.live.pdfPath}" model=${model} flush=${flushInterval}`);
 
     try {
@@ -1583,9 +1605,16 @@ const VoiceAnnotator = {
     }
 
     // With the helper/Terminal backends the launcher returns before Python has
-    // finished its final flush; give it a moment to write remaining words.
+    // finished: wait for its final "done" line (it flushes the last utterance
+    // first) instead of guessing with a fixed delay. Otherwise the final
+    // utterance is lost and the output file is deleted while the helper is
+    // still writing to it.
     if (this.getLiveMicBackend() !== "direct") {
-      await Zotero.Promise.delay(3000);
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline && !this.live.streamDone) {
+        await Zotero.Promise.delay(200);
+        try { await this.pollStreamOutput(); } catch (e) {}
+      }
     }
 
     // Pick up any remaining output and force-resolve pending triggers
@@ -1631,6 +1660,7 @@ const VoiceAnnotator = {
     this.live.streamDone = false;
     this.live.lastWordTime = 0;
     this.live.continuation = null;
+    this.live.lastReportedIndex = 0;
     this.live.stickyUntil = 0;
     this.live.queue = Promise.resolve();
     if (this.live.streamOutPath) { try { this.removeFile(this.live.streamOutPath); } catch (e) {} }
@@ -1779,7 +1809,11 @@ const VoiceAnnotator = {
       if (pending.length === 0) {
         // No new quote: speech right after an annotation extends its comment,
         // so a pause in the middle of dictating a comment doesn't lose the rest.
-        await this.continueLastCommentary();
+        const continued = await this.continueLastCommentary();
+        // Nothing was annotated and nothing continued a comment: the user
+        // spoke but no trigger was recognised, so tell them rather than sit
+        // silently in "Listening…".
+        if (!continued) this.reportUnusedUtterance();
         this.updateLiveOverlayForReader(this.live.reader, "listening");
         return;
       }
@@ -1828,13 +1862,21 @@ const VoiceAnnotator = {
           }
         }
         if (doc) this.setOverlayStage(doc, `${stillPending.length} trigger(s) waiting for quote words…`, "#e67e22");
+        // These words belong to a trigger whose quote hasn't arrived, so they
+        // must not be reported as "no trigger heard".
+        this.live.lastReportedIndex = this.live.words.length;
       } else if (!resolvedAny) {
         // Nothing to resolve in this pass; return to the idle state.
         if (doc) this.updateLiveOverlayStatus(doc, "listening");
       }
       // When something was resolved, keep its final stage (e.g. "Added annotation").
+      if (resolvedAny) this.live.lastReportedIndex = this.live.words.length;
     } catch (e) {
       this.log("error", "doProcessStreamWords:", e);
+      this.dbg(`PROCESS EXCEPTION: ${e && e.message ? e.message : e}`);
+      const doc = this.getReaderDoc(this.live.reader);
+      if (doc) this.setOverlayStage(doc, `Live processing failed — ${e.message || e}`, "#c0392b", 12000);
+      this.notifyLive("Voice Annotator: processing failed", (e && e.message) || String(e), "error");
     }
   },
 
@@ -2006,17 +2048,40 @@ const VoiceAnnotator = {
     this.dbg(`CONTINUATION open for annotation ${annotationID} from word ${this.live.words.length}`);
   },
 
+  // Called when an utterance produced no annotation: say what was heard and
+  // that no trigger word was in it. Otherwise the user speaks a quote and the
+  // plugin appears to do nothing at all.
+  reportUnusedUtterance() {
+    const start = this.live.lastReportedIndex || 0;
+    if (this.live.words.length - start < 2) return;
+    const text = this.live.words.slice(start).map(w => w.word).join(" ").trim();
+    this.live.lastReportedIndex = this.live.words.length;
+    if (!text) return;
+    const triggers = this.getTriggers().map(t => t.phrase).filter(Boolean).slice(0, 4).join(", ");
+    this.dbg(`NO TRIGGER heard in: "${text}"`);
+    const doc = this.getReaderDoc(this.live.reader);
+    if (doc) {
+      this.updateOverlayField(doc, "search", "Heard", text, "#c0392b");
+      this.setOverlayStage(doc, "No trigger word heard — nothing to search", "#c0392b", 12000);
+    }
+    this.notifyLive(
+      "Voice Annotator: no trigger word",
+      `Heard “${this.shorten(text, 110)}” but no trigger. Say ${triggers || "a trigger"} and then the quote.`,
+      "error"
+    );
+  },
+
   async continueLastCommentary() {
     const c = this.live.continuation;
-    if (!c) return;
+    if (!c) return false;
     if (Date.now() > c.until) {
       this.live.continuation = null;
-      return;
+      return false;
     }
     const from = c.fromWordIndex || 0;
-    if (from >= this.live.words.length) return;
+    if (from >= this.live.words.length) return false;
     const text = this.live.words.slice(from).map(w => w.word).join(" ").trim();
-    if (!text) return;
+    if (!text) return false;
 
     let item = null;
     try {
@@ -2026,7 +2091,7 @@ const VoiceAnnotator = {
     }
     if (!item || item.deleted) {
       this.live.continuation = null;
-      return;
+      return false;
     }
     try {
       const spoken = this.live.words.slice(from)
@@ -2042,14 +2107,14 @@ const VoiceAnnotator = {
         if (overlap > 0.7) {
           c.fromWordIndex = this.live.words.length;
           this.dbg(`CONTINUATION ignored quote tail (${Math.round(overlap * 100)}% in quote)`);
-          return;
+          return true;
         }
       }
       const existing = String(item.annotationComment || "").trim();
       // Never append something that is already in the comment.
       if (existing && this.normalizeText(existing).includes(this.normalizeText(text))) {
         c.fromWordIndex = this.live.words.length;
-        return;
+        return true;
       }
       item.annotationComment = existing ? existing + " " + text : text;
       await item.saveTx();
@@ -2061,9 +2126,11 @@ const VoiceAnnotator = {
         this.setOverlayStage(doc, `Comment continued (p.${c.pageLabel || "?"})`, "#2ecc71", 5000);
       }
       this.dbg(`CONTINUATION appended "${text}" to annotation ${c.annotationID}`);
+      return true;
     } catch (e) {
       this.dbg(`CONTINUATION failed: ${e && e.message ? e.message : e}`);
       this.live.continuation = null;
+      return false;
     }
   },
 
