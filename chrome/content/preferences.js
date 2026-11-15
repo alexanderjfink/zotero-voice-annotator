@@ -291,6 +291,15 @@
     mvLog("init called");
     try {
       const g = (id) => document.getElementById(id);
+      // Which build is actually loaded: the module is only reloaded when
+      // Zotero restarts, so this line is the reliable indicator.
+      try {
+        const b = g("zva-buildLine");
+        if (b) {
+          const stamp = (typeof Zotero !== "undefined" && Zotero.VoiceAnnotator && Zotero.VoiceAnnotator.buildStamp) || "unknown";
+          b.textContent = "Loaded plugin build: " + stamp;
+        }
+      } catch (e2) {}
       g("zva-enabled").checked = P("enabled", true) !== false;
       g("zva-transcriptionMode").value = P("transcriptionMode", "python");
       g("zva-whisperModel").value = P("whisperModel", "base");

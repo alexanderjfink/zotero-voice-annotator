@@ -9,7 +9,7 @@ const VoiceAnnotator = {
   menuItems: [],
   // Bump on every build: written to the profile's zva-live.log at startup so
   // it is possible to tell which build is actually running.
-  buildStamp: "2026-11-15T10:00Z",
+  buildStamp: "2026-11-15T09:56Z",
   dbgLines: [],
   dbgPath: null,
   lastAlertAt: 0,
@@ -254,6 +254,11 @@ const VoiceAnnotator = {
     this.rootURI = rootURI;
     this.log("info", "Initializing Zotero Voice Annotator plugin");
     this.dbg(`INIT build=${this.buildStamp} version=${version}`);
+    // Out-of-band proof of which build actually initialized (prefs.js is on
+    // disk, unlike the module code in memory).
+    try {
+      Zotero.Prefs.set("extensions.zotero-voice-annotator.loadedBuild", `${this.buildStamp} (v${version})`, true);
+    } catch (e) {}
 
     // Migrate preferences saved under the old extensions.marginalvoice prefix
     await this.migrateLegacyPrefs();
