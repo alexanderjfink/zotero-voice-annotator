@@ -569,6 +569,7 @@ def stream(args):
     min_chunk = max(0.25, float(args.min_chunk or 0.5))
     window_seconds = 20.0
     pause_seconds = max(0.4, float(getattr(args, "pause", None) or 3.0))
+    max_seconds = float(getattr(args, "max_seconds", None) or 7200)  # safety cap
     silence_rms = 0.004
 
     if args.stop_file and os.path.exists(args.stop_file):
@@ -675,9 +676,12 @@ def stream(args):
 
     try:
         with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", callback=callback) as audio_stream:
+            start_time = time.monotonic()
             last_flush = time.monotonic()
             while True:
                 now = time.monotonic()
+                if now - start_time > max_seconds:
+                    break  # safety cap: never linger forever
                 speaking = (now - last_speech) <= pause_seconds
                 if now - last_flush >= flush_interval:
                     last_flush = now
@@ -738,6 +742,7 @@ def main():
     stream_parser.add_argument("--flush-interval", type=float, default=2.0, help="Seconds between transcription flushes")
     stream_parser.add_argument("--min-chunk", type=float, default=0.5, help="Minimum seconds of new audio before flushing")
     stream_parser.add_argument("--pause", type=float, default=3.0, help="Silence seconds that end an utterance")
+    stream_parser.add_argument("--max-seconds", type=float, default=7200, help="Safety cap on stream lifetime")
     stream_parser.add_argument("--stop-file", default=None, help="Stop (after final flush) when this file exists")
     stream_parser.add_argument("--output-file", default=None, help="JSONL file to append output to (default: stdout)")
 

@@ -149,6 +149,9 @@ const VoiceAnnotator = {
     // Extract bundled helper script to a temp file so Python can execute it
     await this.extractHelperScript();
 
+    // Clean up any stream orphaned by a previous crash/quit (macOS helper).
+    this.killLingeringStreams().catch(() => {});
+
     // Register preference pane
     if (Zotero.PreferencePanes) {
       try {
@@ -999,6 +1002,15 @@ const VoiceAnnotator = {
     }
   },
 
+  async killLingeringStreams() {
+    if (!Zotero.isMac) return;
+    try {
+      // pkill exits 1 when nothing matches (no throw via runCommandAsync).
+      await this.runCommandAsync("/usr/bin/pkill", ["-f", "zaa-helper.py stream"]).catch(() => {});
+    } catch (e) {}
+    await Zotero.Promise.delay(200);
+  },
+
   async startCapture() {
     if (this.live.capturing) return;
     const backend = this.getLiveMicBackend();
@@ -1021,6 +1033,11 @@ const VoiceAnnotator = {
     this.live.lastWordTime = Date.now();
 
     this.log("info", "Live stream output file:", outFile.path);
+    // A previous stream may still be running (after a crash, or if it never
+    // received its stop file). The helper (LaunchServices) backend won't
+    // relaunch an app that is already running, so a lingering stream would
+    // make every new session silently fail to start. Kill any orphans first.
+    await this.killLingeringStreams();
     this.live.capturing = true;
 
     try {
