@@ -31,8 +31,10 @@ async function startupInner({ id, version, resourceURI, rootURI }) {
     Zotero.debug("[ZoteroVoiceAnnotator] Chrome registration failed: " + e.message);
   }
 
-  // Load main module into a scope with required globals
-  const scriptURI = rootURI + "modules/zotero-voice-annotator.js";
+  // Load main module into a scope with required globals. The filename includes
+  // the version: Gecko's startup cache compiles scripts by URL, so a fixed path
+  // would keep running a stale module after the XPI was replaced.
+  const scriptURI = rootURI + "modules/zotero-voice-annotator-" + version + ".js";
   Services.scriptloader.loadSubScript(scriptURI, {
     Zotero,
     Components,

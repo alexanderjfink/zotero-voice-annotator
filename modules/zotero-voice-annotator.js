@@ -9,7 +9,7 @@ const VoiceAnnotator = {
   menuItems: [],
   // Bump on every build: written to the profile's zva-live.log at startup so
   // it is possible to tell which build is actually running.
-  buildStamp: "2026-11-15T10:05Z",
+  buildStamp: "2026-11-15T10:38Z",
   dbgLines: [],
   dbgPath: null,
   lastAlertAt: 0,
@@ -223,30 +223,46 @@ const VoiceAnnotator = {
     }
   },
 
-  // Report a live-mode failure. Zotero's ProgressWindow popup does not appear
-  // at all in this setup (it opens a window that never paints), so errors use
-  // Zotero's own alert dialog (Services.prompt.alert), which cannot be hidden,
-  // on the window the user is actually looking at.
+  // Report a live-mode failure in Zotero's corner notification popup (the same
+  // one Zotero uses for save errors), attached to the window in use. Errors get
+  // the standard red cross line; a modal dialog is only the last resort if the
+  // popup cannot be created at all.
   notifyLive(title, body, tone) {
     this.dbg(`NOTIFY[${tone || "info"}] ${title}${body ? " :: " + body : ""}`);
     const text = String(body || "");
+    const clipped = text.length > 220 ? text.slice(0, 217) + "…" : text;
     const win = this.focusedWindow();
-    // Do not stack dialogs when several failures happen in a row.
+    // Don't stack a pile of popups when several failures happen at once.
     const now = Date.now();
-    if (this.lastAlertAt && now - this.lastAlertAt < 4000) {
-      this.dbg("NOTIFY suppressed (a dialog was shown moments ago)");
+    if (this.lastAlertAt && now - this.lastAlertAt < 2500) {
+      this.dbg("NOTIFY suppressed (a popup was shown moments ago)");
       return false;
     }
     try {
-      Zotero.alert(win || null, title || "Voice Annotator", text || "");
-      this.lastAlertAt = Date.now();
+      const pw = new Zotero.ProgressWindow({ window: win || undefined, closeOnClick: true });
+      pw.changeHeadline(title || "Voice Annotator");
+      pw.show();
+      if (tone === "error") {
+        const item = new pw.ItemProgress(null, clipped || "Failed");
+        item.setError();
+      } else if (clipped) {
+        pw.addDescription(clipped);
+      }
+      pw.startCloseTimer(tone === "error" ? 12000 : 6000);
+      this.lastAlertAt = now;
       this.lastNotifyOpened = true;
-      this.dbg("NOTIFY alert shown");
+      this.dbg("NOTIFY popup shown");
       return true;
     } catch (e) {
-      this.dbg(`NOTIFY alert failed: ${e && e.message ? e.message : e}`);
+      this.dbg(`NOTIFY popup failed: ${e && e.message ? e.message : e}`);
       this.log("error", "notifyLive:", e);
-      return false;
+      try {
+        Zotero.alert(win || null, title || "Voice Annotator", text || "");
+        this.lastNotifyOpened = true;
+        return true;
+      } catch (e2) {
+        return false;
+      }
     }
   },
 
@@ -258,6 +274,18 @@ const VoiceAnnotator = {
     // disk, unlike the module code in memory).
     try {
       Zotero.Prefs.set("extensions.zotero-voice-annotator.loadedBuild", `${this.buildStamp} (v${version})`, true);
+    } catch (e) {}
+    // After an update, confirm in the corner notification popup that this build
+    // is running (and that notifications work) — once per build.
+    try {
+      if (Zotero.Prefs.get("extensions.zotero-voice-annotator.notifiedBuild", true) !== this.buildStamp) {
+        Zotero.Prefs.set("extensions.zotero-voice-annotator.notifiedBuild", this.buildStamp, true);
+        setTimeout(() => {
+          try {
+            this.notifyLive(`Voice Annotator ${version} loaded`, "Notifications appear here, in the corner.", "info");
+          } catch (e) {}
+        }, 2500);
+      }
     } catch (e) {}
 
     // Migrate preferences saved under the old extensions.marginalvoice prefix
@@ -1408,8 +1436,7 @@ const VoiceAnnotator = {
     } catch (e) {
       return "Notification failed: " + (e && e.message ? e.message : e);
     }
-    const log = this.dbgPath || "zva-helper/zva-live.log in the Zotero profile";
-    return `Alert shown in window "${winType}" (${opened}) at ${new Date().toLocaleTimeString()}. Log: ${log}`;
+    return `Notification requested in "${winType}" (${opened ? "shown" : "failed"}) at ${new Date().toLocaleTimeString()}.`;
   },
 
   async copyDiagnostics() {
