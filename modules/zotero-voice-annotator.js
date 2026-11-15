@@ -33,6 +33,7 @@ const VoiceAnnotator = {
     lastAnnotationID: null,  // id of the most recent annotation (for undo)
     stickyUntil: 0,          // keep a result/failure stage on screen until then
     lastMatchError: "",      // error text reported by the matcher helper
+    continuation: null,      // {annotationID, pageLabel, fromWordIndex, until}
     lastStageText: "",       // last stage shown in the overlay
     prefObservers: [],       // Symbols to unregister on shutdown
     toolbarButtons: [],      // [{ reader, button }]
@@ -169,13 +170,19 @@ const VoiceAnnotator = {
   notifyLive(title, body, tone) {
     this.dbg(`NOTIFY[${tone || "info"}] ${title}${body ? " :: " + body : ""}`);
     try {
+      const text = String(body || "");
+      const clipped = text.length > 200 ? text.slice(0, 197) + "…" : text;
+      // A regular Zotero notification popup (bottom-right of the main window).
+      // Errors use the standard red cross line, like Zotero's own save errors.
       const pw = new Zotero.ProgressWindow({ closeOnClick: true });
-      pw.changeHeadline(title);
-      if (body) {
-        const text = String(body);
-        pw.addDescription(text.length > 200 ? text.slice(0, 197) + "…" : text);
-      }
+      pw.changeHeadline(title || "Voice Annotator");
       pw.show();
+      if (tone === "error") {
+        const line = new pw.ItemProgress(null, clipped || "Failed");
+        line.setError();
+      } else if (clipped) {
+        pw.addDescription(clipped);
+      }
       pw.startCloseTimer(tone === "error" ? 12000 : 6000);
     } catch (e) {
       this.log("error", "notifyLive:", e);
@@ -188,6 +195,7 @@ const VoiceAnnotator = {
 
     // Migrate preferences saved under the old extensions.marginalvoice prefix
     await this.migrateLegacyPrefs();
+    this.clearLegacyAnnotationTag();
 
     // Extract bundled helper script to a temp file so Python can execute it
     await this.extractHelperScript();
@@ -291,6 +299,22 @@ const VoiceAnnotator = {
       triggers: JSON.stringify(this.defaultTriggers)
     };
     return defaults[key];
+  },
+
+  // The plugin used to tag every annotation "voice-annotator" by default. That
+  // is no longer wanted, so clear a stored value that is still the old default
+  // (once; a tag the user types later is left alone).
+  clearLegacyAnnotationTag() {
+    const NEW = "extensions.zotero-voice-annotator.";
+    try {
+      if (Zotero.Prefs.get(NEW + "tagDefaultCleared", true)) return;
+      const tag = String(Zotero.Prefs.get(NEW + "annotationTag", true) || "").trim().toLowerCase();
+      if (tag === "voice-annotator" || tag === "voice annotator" || tag === "zotero-voice-annotator") {
+        Zotero.Prefs.set(NEW + "annotationTag", "", true);
+        this.log("info", "Cleared the old default annotation tag");
+      }
+      Zotero.Prefs.set(NEW + "tagDefaultCleared", true, true);
+    } catch (e) {}
   },
 
   async migrateLegacyPrefs() {
@@ -1606,6 +1630,8 @@ const VoiceAnnotator = {
     this.live.scannedWords = 0;
     this.live.streamDone = false;
     this.live.lastWordTime = 0;
+    this.live.continuation = null;
+    this.live.stickyUntil = 0;
     this.live.queue = Promise.resolve();
     if (this.live.streamOutPath) { try { this.removeFile(this.live.streamOutPath); } catch (e) {} }
     if (this.live.stopFilePath) { try { this.removeFile(this.live.stopFilePath); } catch (e) {} }
@@ -1751,9 +1777,14 @@ const VoiceAnnotator = {
       this.scanForStreamTriggers();
       const pending = this.live.pendingTriggers.filter(t => !t.resolved);
       if (pending.length === 0) {
+        // No new quote: speech right after an annotation extends its comment,
+        // so a pause in the middle of dictating a comment doesn't lose the rest.
+        await this.continueLastCommentary();
         this.updateLiveOverlayForReader(this.live.reader, "listening");
         return;
       }
+      // A new trigger starts a new annotation: stop extending the old comment.
+      this.live.continuation = null;
 
       // Utterance-based: every resolved utterance is a complete unit, so the
       // boundary limit is the end of the words received so far. A trigger's
@@ -1896,10 +1927,12 @@ const VoiceAnnotator = {
           await this.appendCommentaryToAnnotation(existingAnnotation, commentary);
           this.dbg("RESOLVE appended commentary (fuzzy)");
           if (doc) this.setOverlayStage(doc, `Appended comment (p.${this.pageText(m)}) — already highlighted`, "#2ecc71", 8000);
+          this.startCommentaryContinuation(existingAnnotation.id, this.pageText(m));
         } else {
-          await this.createHighlightAnnotation(this.live.pdfItem, m.sentence, commentary, m, occ.color);
+          const ann = await this.createHighlightAnnotation(this.live.pdfItem, m.sentence, commentary, m, occ.color);
           this.dbg(`RESOLVE created annotation (fuzzy) p.${m.pageIndex} comment="${commentary}"`);
           if (doc) this.setOverlayStage(doc, `Added annotation (p.${this.pageText(m)})`, "#2ecc71", 8000);
+          this.startCommentaryContinuation(ann && ann.id, this.pageText(m));
         }
         return;
       }
@@ -1911,16 +1944,16 @@ const VoiceAnnotator = {
       const minMatch = /title/i.test(occ.phrase) ? 1 : 2;
       if (matchedCount < minMatch) {
         const reason = this.live.lastMatchError
-          ? `Matcher error: ${this.live.lastMatchError}`
-          : (m ? `Only ${matchedCount} word(s) matched` : "Phrase not found in the PDF");
+          ? `matcher error: ${this.live.lastMatchError}`
+          : (m ? `only ${matchedCount} word(s) matched` : "phrase not found in the PDF");
         this.dbg(`RESOLVE FAILED trigger="${occ.phrase}" matched=${matchedCount} reason="${reason}" page=${pageHint === undefined ? "?" : pageHint}`);
         if (doc) {
           this.setOverlayStage(doc, `Not highlighted — ${reason}`, "#c0392b", 15000);
           this.updateOverlayField(doc, "match", "Result", `Not found — ${reason}`, "#c0392b");
         }
         this.notifyLive(
-          "Voice Annotator: no highlight",
-          `Could not find this in the PDF: "${this.shorten(fullPhrase, 110)}" (${reason})`,
+          "Voice Annotator: quote not found",
+          `Could not find “${this.shorten(fullPhrase, 110)}” — ${reason}.`,
           "error"
         );
         return;
@@ -1956,6 +1989,82 @@ const VoiceAnnotator = {
   shorten(text, max) {
     const s = String(text || "").replace(/\s+/g, " ").trim();
     return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  },
+
+  // Open a short window in which further speech (with no new trigger) is
+  // appended to the comment of the annotation just made. Dictating a comment
+  // naturally contains pauses; without this, the utterance that ends at the
+  // first pause keeps only part of what was said.
+  startCommentaryContinuation(annotationID, pageLabel) {
+    if (!annotationID) return;
+    this.live.continuation = {
+      annotationID,
+      pageLabel: pageLabel || "",
+      fromWordIndex: this.live.words.length,
+      until: Date.now() + 15000
+    };
+    this.dbg(`CONTINUATION open for annotation ${annotationID} from word ${this.live.words.length}`);
+  },
+
+  async continueLastCommentary() {
+    const c = this.live.continuation;
+    if (!c) return;
+    if (Date.now() > c.until) {
+      this.live.continuation = null;
+      return;
+    }
+    const from = c.fromWordIndex || 0;
+    if (from >= this.live.words.length) return;
+    const text = this.live.words.slice(from).map(w => w.word).join(" ").trim();
+    if (!text) return;
+
+    let item = null;
+    try {
+      item = Zotero.Items.get(c.annotationID);
+    } catch (e) {
+      item = null;
+    }
+    if (!item || item.deleted) {
+      this.live.continuation = null;
+      return;
+    }
+    try {
+      const spoken = this.live.words.slice(from)
+        .map(w => w.normalized || this.normalizeWord(w.word))
+        .filter(Boolean);
+      // If these words are mostly the quote itself (the tail of a sentence that
+      // was already highlighted), it is not commentary — drop them instead of
+      // duplicating the quote in the note.
+      const quoteWords = new Set(String(item.annotationText || "")
+        .split(/\s+/).map(w => this.normalizeWord(w)).filter(Boolean));
+      if (spoken.length && quoteWords.size) {
+        const overlap = spoken.filter(w => quoteWords.has(w)).length / spoken.length;
+        if (overlap > 0.7) {
+          c.fromWordIndex = this.live.words.length;
+          this.dbg(`CONTINUATION ignored quote tail (${Math.round(overlap * 100)}% in quote)`);
+          return;
+        }
+      }
+      const existing = String(item.annotationComment || "").trim();
+      // Never append something that is already in the comment.
+      if (existing && this.normalizeText(existing).includes(this.normalizeText(text))) {
+        c.fromWordIndex = this.live.words.length;
+        return;
+      }
+      item.annotationComment = existing ? existing + " " + text : text;
+      await item.saveTx();
+      c.fromWordIndex = this.live.words.length;
+      c.until = Date.now() + 15000;
+      const doc = this.getReaderDoc(this.live.reader);
+      if (doc) {
+        this.updateOverlayField(doc, "comment", "Comment", item.annotationComment, "#23663a");
+        this.setOverlayStage(doc, `Comment continued (p.${c.pageLabel || "?"})`, "#2ecc71", 5000);
+      }
+      this.dbg(`CONTINUATION appended "${text}" to annotation ${c.annotationID}`);
+    } catch (e) {
+      this.dbg(`CONTINUATION failed: ${e && e.message ? e.message : e}`);
+      this.live.continuation = null;
+    }
   },
 
   // Given the spoken content words after a trigger and the PDF sentence that
@@ -2002,15 +2111,15 @@ const VoiceAnnotator = {
       match = await this.matchQuoteInPDF(pdfPath, segment.quoteCandidate, undefined, false);
     }
     if (!match) {
-      const reason = this.live.lastMatchError || "Phrase not found in the PDF";
+      const reason = this.live.lastMatchError || "phrase not found in the PDF";
       this.dbg(`SEGMENT no match: ${reason}`);
       if (doc) {
         this.setOverlayStage(doc, `Not highlighted — ${reason}`, "#c0392b", 15000);
         this.updateOverlayField(doc, "match", "Result", `Not found — ${reason}`, "#c0392b");
       }
       this.notifyLive(
-        "Voice Annotator: no highlight",
-        `Could not find: "${this.shorten(segment.quoteCandidate, 110)}" (${reason})`,
+        "Voice Annotator: quote not found",
+        `Could not find “${this.shorten(segment.quoteCandidate, 110)}” — ${reason}.`,
         "error"
       );
       return;
@@ -2046,10 +2155,12 @@ const VoiceAnnotator = {
         await this.appendCommentaryToAnnotation(existingAnnotation, commentary);
         this.dbg(`SEGMENT appended commentary p.${finalMatch.pageIndex}`);
         if (doc) this.setOverlayStage(doc, `Appended comment (p.${this.pageText(finalMatch)}) — already highlighted`, "#2ecc71", 8000);
+        this.startCommentaryContinuation(existingAnnotation.id, this.pageText(finalMatch));
       } else {
         const ann = await this.createHighlightAnnotation(pdfItem, finalMatch.sentence, commentary, finalMatch, segment.color);
         this.dbg(`SEGMENT created annotation key=${ann?.key || "?"} p.${finalMatch.pageIndex} rects=${JSON.stringify(finalMatch.rects)}`);
         if (doc) this.setOverlayStage(doc, `Added annotation (p.${this.pageText(finalMatch)})`, "#2ecc71", 8000);
+        this.startCommentaryContinuation(ann && ann.id, this.pageText(finalMatch));
       }
     } catch (e) {
       this.dbg(`SEGMENT ANNOTATION ERROR: ${e && e.message ? e.message : e}`);

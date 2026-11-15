@@ -742,10 +742,15 @@ def stream(args):
         emit_from = abs_partial / sample_rate
         new_words = [w for w in words if w["start"] >= emit_from]
         if new_words:
-            # Confirmed speech: the partial model actually produced new words.
+            emit({"type": "words", "words": new_words})
+        # Speech is still going if the model heard words right up to the end of
+        # the window — even when those words were already emitted as a partial.
+        # Tracking only NEW words let the pause timer go stale during a short
+        # pause, which ended the utterance in the middle of a dictated comment.
+        audio_end = abs_total / sample_rate
+        if any(w["end"] >= audio_end - 1.2 for w in words):
             last_speech = time.monotonic()
             speech_since_utterance = True
-            emit({"type": "words", "words": new_words})
         else:
             advance_idle_utterance_end()
         abs_partial = abs_total

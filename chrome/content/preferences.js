@@ -198,7 +198,7 @@
       const defaults = {
         enabled: true, transcriptionMode: "python", pythonPath: "", helperScriptPath: "",
         customCommandPath: "", customCommandArgs: "", whisperModel: "base", language: "auto",
-        annotationTag: "voice-annotator", silenceTimeout: 5, skipDuplicates: true, logLevel: "info",
+        annotationTag: "", silenceTimeout: 5, skipDuplicates: true, logLevel: "info",
         liveMode: "toggle", livePartialModel: "base", liveMicBackend: "helper",
         liveShortcut: "CmdOrCtrl+Shift+V", liveFlushInterval: 2, liveSilenceTimeout: 3,
         liveShowOverlay: true, liveShowTranscript: true, liveOverlayCorner: "top-right"
@@ -301,7 +301,7 @@
       g("zva-customCommandPath").value = P("customCommandPath", "");
       g("zva-customCommandArgs").value = P("customCommandArgs", "");
       g("zva-silenceTimeout").value = P("silenceTimeout", 5);
-      g("zva-annotationTag").value = P("annotationTag", "voice-annotator");
+      g("zva-annotationTag").value = P("annotationTag", "");
       g("zva-skipDuplicates").checked = P("skipDuplicates", true);
       g("zva-logLevel").value = P("logLevel", "info");
       g("zva-liveMode").value = P("liveMode", "toggle");
