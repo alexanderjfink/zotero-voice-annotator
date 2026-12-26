@@ -55,20 +55,6 @@ async function startupInner({ id, version, resourceURI, rootURI }) {
   } catch (e) {
     Zotero.debug("[ZoteroVoiceAnnotator] module check failed: " + e);
   }
-  try {
-    let text = "";
-    if (Zotero.File.getContentsFromURLAsync) {
-      text = await Zotero.File.getContentsFromURLAsync(scriptURI);
-    } else {
-      text = await Zotero.File.getContentsAsync(scriptURI);
-    }
-    Zotero.debug("[ZoteroVoiceAnnotator] module text at " + scriptURI + ": chars=" + text.length
-      + " hasBuildStamp=" + text.includes("buildStamp")
-      + " hasLoadedBuild=" + text.includes("loadedBuild"));
-  } catch (e) {
-    Zotero.debug("[ZoteroVoiceAnnotator] module text read failed: " + e);
-  }
-
   // Initialize plugin
   if (typeof Zotero.VoiceAnnotator !== "undefined") {
     await Zotero.VoiceAnnotator.init({ id, version, rootURI });

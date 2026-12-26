@@ -3,6 +3,16 @@
     "zotero-voice-annotator@alexanderjfink.github.io": {
       "updates": [
         {
+          "version": "1.2.7",
+          "update_link": "https://github.com/alexanderjfink/zotero-voice-annotator/releases/download/v1.2.7/zotero-voice-annotator-1.2.7.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999",
+              "strict_max_version": "11.*"
+            }
+          }
+        },
+        {
           "version": "1.2.0",
           "update_link": "https://github.com/alexanderjfink/zotero-voice-annotator/releases/download/v1.2.0/zotero-voice-annotator-1.2.0.xpi",
           "applications": {

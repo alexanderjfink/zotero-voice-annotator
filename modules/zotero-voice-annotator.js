@@ -9,7 +9,7 @@ const VoiceAnnotator = {
   menuItems: [],
   // Bump on every build: written to the profile's zva-live.log at startup so
   // it is possible to tell which build is actually running.
-  buildStamp: "2026-11-15T10:38Z",
+  buildStamp: "2026-12-26T14:10Z",
   dbgLines: [],
   dbgPath: null,
   lastAlertAt: 0,

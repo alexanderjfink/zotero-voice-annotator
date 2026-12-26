@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Voice Annotator",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "description": "Transcribe audio recordings and create PDF highlights from spoken quotes. Includes live voice annotation in the PDF reader.",
   "author": "Alexander Fink",
   "homepage_url": "https://github.com/alexanderjfink/zotero-voice-annotator",
@@ -14,7 +14,7 @@
       "id": "zotero-voice-annotator@alexanderjfink.github.io",
       "update_url": "https://raw.githubusercontent.com/alexanderjfink/zotero-voice-annotator/main/updates.json",
       "strict_min_version": "6.999",
-      "strict_max_version": "10.*"
+      "strict_max_version": "11.*"
     }
   }
 }
